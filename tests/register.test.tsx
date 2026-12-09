@@ -4,7 +4,11 @@ import type { On } from 'claude-code'
 import {
   ACK_SOUND,
   answeredRef,
+  cancelTextOf,
   chime,
+  doneTextOf,
+  dragRatioOf,
+  isCancelText,
   answerTextOf,
   dayLabelOf,
   soundOf,
@@ -17,10 +21,12 @@ import {
   taskCountsOf,
   listRows,
   navRowsOf,
+  pinnedOffsetOf,
   rowsOf,
   spansDays,
   thumbOf,
 } from '../hooks/register'
+import { ratioOf } from '../hooks/scrollbar'
 import type { Question } from '../types'
 
 const OPEN = 'mcp__pending-questions__question_open'
@@ -118,6 +124,7 @@ const engine = (
     return { value: undefined }
   })
   const tools: string[] = []
+  const descriptions: string[] = []
   const commands: string[] = []
   on('process.run', async (_, e) => {
     const isAlert = e.argv[0] === ALERT[0]
@@ -169,6 +176,7 @@ const engine = (
   })
   on('tool.register', (_, e) => {
     tools.push(e.name)
+    descriptions.push(e.description)
     return { value: { tool: e.name } }
   })
   const opened: string[] = []
@@ -188,7 +196,11 @@ const engine = (
       value: isPaneShown ? [{ id: 'pending-questions', title: 'Agent inbox', isShown: true, isFocused: false, isPlaced: true }] : [],
     }
   })
-  on('ui.scroll', () => ({}))
+  const scrolls: { offset: number; bodyRows: number; contentRows: number; origin: string }[] = []
+  on('ui.scroll', (_, e) => {
+    scrolls.push({ offset: e.offset, bodyRows: e.bodyRows, contentRows: e.contentRows, origin: e.origin.kind })
+    return {}
+  })
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('prompt.read', () => ({ value: { text: '', cursor: 0 } }))
   const pluginSubmits: string[] = []
@@ -238,7 +250,26 @@ const engine = (
       return release
     },
   }
-  return { statuses, titles, storeReads, submitted, pluginSubmits, clock, tools, commands, plays, alerts, logs, opened, toasts, fs, store, control }
+  return {
+    statuses,
+    titles,
+    storeReads,
+    submitted,
+    pluginSubmits,
+    clock,
+    tools,
+    commands,
+    plays,
+    alerts,
+    logs,
+    opened,
+    toasts,
+    fs,
+    store,
+    control,
+    scrolls,
+    descriptions,
+  }
 }
 
 const question = (n: number, askedAt: string): Question => ({ n, question: `q${n}`, context: '', options: [], askedAt })
@@ -510,8 +541,9 @@ const scrolled = (offset: number, bodyRows: number, contentRows: number) =>
     origin: { kind: 'person' },
   }) as never
 
-const thumbRows = async (ui: { find: (q: { type: string; key: string }) => Promise<{ children: unknown[] } | undefined> }) =>
-  ((await ui.find({ type: 'Box', key: 'scrollbar' }))?.children ?? []).flatMap((row, i) => (JSON.stringify(row).includes('█') ? [i] : []))
+const thumbRows = async (ui: {
+  findAll: (q: { type: string; in?: string }) => Promise<readonly { text?: string }[]>
+}) => (await ui.findAll({ type: 'Text', in: 'scrollbar-drag' })).flatMap((row, i) => (row.text === '█' ? [i] : []))
 
 describe('pinned tabs', () => {
   test('the tabs row is counted with wide emoji and wraps as whole tabs', () => {
@@ -558,7 +590,7 @@ describe('scrollbar', () => {
     const ui = await $.ui.mount(sized(5))
     const bar = await ui.find({ type: 'Box', key: 'scrollbar' })
     expect(bar?.props).toMatchObject({ position: 'absolute', right: 0, top: 0, height: 5 })
-    expect(await ui.findAll({ type: 'Text', text: /^[│█]$/ })).toHaveLength(5)
+    expect(await ui.findAll({ type: 'Text', text: /^[│█]$/, in: 'scrollbar-drag' })).toHaveLength(5)
     expect(await thumbRows(ui)).toEqual([0])
 
     await ui.redraw(sized(5, 14).props)
@@ -2223,5 +2255,266 @@ describe('ClickUp-format tasks', () => {
     await clock.advance(5_000)
     expect(toasts).toContain('T-12 status: in_progress → done')
     expect(statuses.at(-1)).toBe('📋 1/2 tasks · /questions')
+  })
+})
+
+describe('cancel and comment', () => {
+  test('the messages name the item, what happened and the comment', () => {
+    expect(doneTextOf(2)).toBe('[A2 · done]')
+    expect(doneTextOf(2, '  merged by hand ')).toBe('[A2 · done] merged by hand')
+    expect(cancelTextOf('A', 2, 'not needed')).toBe('[A2 · cancelled] not needed')
+    expect(cancelTextOf('Q', 5)).toBe('[Q5 · cancelled]')
+    expect(isCancelText('[Q5 · cancelled]')).toBe(true)
+    expect(isCancelText('[A2 · done] cancelled')).toBe(false)
+  })
+
+  test('Done sends the comment written under the action', async ($, on) => {
+    const { pluginSubmits, toasts, clock } = engine(on)
+    await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+    await $.tool.call({ tool: ACTION_OPEN, action: 'merge it' })
+
+    const ui = await $.ui.mount(PANE)
+    await ui.press({ key: 'nav-actions' })
+    await ui.press({ key: 'a-1' })
+    await ui.input({ key: 'action-comment-1', text: 'merged, but CI was red', kind: 'change' })
+    await ui.press({ key: 'action-done' })
+    await clock.settle()
+    expect(pluginSubmits).toEqual(['[A1 · done] merged, but CI was red'])
+    expect(toasts).toContain('A1 done.')
+    expect(await ui.find({ type: 'Button', key: 'a-1' })).toBeUndefined()
+    await ui.unmount()
+  })
+
+  test('Cancel drops the action and tells the agent, with the comment', async ($, on) => {
+    const { pluginSubmits, toasts, clock, store } = engine(on)
+    await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+    await $.tool.call({ tool: ACTION_OPEN, action: 'merge it' })
+
+    const ui = await $.ui.mount(PANE)
+    await ui.press({ key: 'nav-actions' })
+    await ui.press({ key: 'a-1' })
+    await ui.input({ key: 'action-comment-1', text: 'not needed any more', kind: 'change' })
+    await ui.press({ key: 'action-cancel' })
+    await clock.settle()
+    expect(pluginSubmits).toEqual(['[A1 · cancelled] not needed any more'])
+    expect(toasts).toContain('A1 cancelled.')
+    expect(toasts).not.toContain('A1 done.')
+    expect(store.get('actions:session-1')).toEqual([])
+    await ui.unmount()
+  })
+
+  test('a Cancel that cannot be sent leaves the action pending', async ($, on) => {
+    const { control, toasts, clock } = engine(on)
+    await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+    await $.tool.call({ tool: ACTION_OPEN, action: 'merge it' })
+    control.failSubmits()
+
+    const ui = await $.ui.mount(PANE)
+    await ui.press({ key: 'nav-actions' })
+    await ui.press({ key: 'a-1' })
+    await ui.press({ key: 'action-cancel' })
+    await clock.settle()
+    expect(toasts).toContain('Could not cancel A1. It is still pending.')
+    await ui.press({ key: 'a-1' })
+    expect(await ui.find({ type: 'Button', key: 'action-cancel' })).toBeDefined()
+    await ui.unmount()
+  })
+
+  test('while a Cancel is on its way the action says so', async ($, on) => {
+    const { control, clock } = engine(on)
+    await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+    await $.tool.call({ tool: ACTION_OPEN, action: 'merge it' })
+    const release = control.holdSubmits()
+
+    const ui = await $.ui.mount(PANE)
+    await ui.press({ key: 'nav-actions' })
+    await ui.press({ key: 'a-1' })
+    await ui.press({ key: 'action-cancel' })
+    await ui.press({ key: 'a-1' })
+    expect(await ui.find({ type: 'Text', text: /^⏳ Cancelled at/ })).toBeDefined()
+    release()
+    await clock.settle()
+    await ui.unmount()
+  })
+
+  test('Cancel question drops the question and tells the agent', async ($, on) => {
+    const { pluginSubmits, toasts, clock, store } = engine(on)
+    await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+    await $.tool.call({ tool: OPEN, question: 'Which name?' })
+
+    const ui = await $.ui.mount(PANE)
+    await ui.press({ key: 'q-1' })
+    await ui.press({ key: 'question-cancel' })
+    await clock.settle()
+    expect(pluginSubmits).toEqual(['[Q1 · cancelled]'])
+    expect(toasts).toContain('Q1 cancelled.')
+    expect(toasts).not.toContain('Q1 answered.')
+    expect(store.get('open:session-1')).toEqual([])
+    await ui.unmount()
+  })
+
+  test('a cancel typed in the chat closes the item as cancelled', async ($, on) => {
+    const { toasts, clock } = engine(on)
+    await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+    await $.tool.call({ tool: OPEN, question: 'Which name?' })
+    await $.tool.call({ tool: ACTION_OPEN, action: 'merge it' })
+
+    await $.prompt.submit({ text: '[Q1 · cancelled]', wait: false, origin: { kind: 'composer' } })
+    await $.prompt.submit({ text: '[A1 · cancelled] no time', wait: false, origin: { kind: 'composer' } })
+    await clock.settle()
+    expect(toasts).toEqual(expect.arrayContaining(['Q1 cancelled.', 'A1 cancelled.']))
+  })
+
+  test('the agent is told what a cancel and a comment mean', async ($, on) => {
+    const { descriptions } = engine(on)
+    await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+    const described = descriptions.join('\n')
+    expect(described).toContain('[Q<n> · cancelled]')
+    expect(described).toContain('[A<n> · cancelled]')
+    expect(described).toContain('comment')
+  })
+})
+
+describe('scrollbar drag', () => {
+  test('the drag ratio follows the pointer from where the thumb was grabbed', () => {
+    const bar = { rows: 10, start: 2, size: 4 }
+    expect(ratioOf(2, 0, bar)).toBe(2 / 6)
+    expect(ratioOf(5, 1, bar)).toBe(4 / 6)
+    expect(ratioOf(-3, 0, bar)).toBe(0)
+    expect(ratioOf(30, 0, bar)).toBe(1)
+    expect(ratioOf(3, 0, { rows: 4, start: 0, size: 4 })).toBe(0)
+  })
+
+  test('only a finite ratio from the scrollbar moves the pane, kept between 0 and 1', () => {
+    expect(dragRatioOf({ ratio: 0.25 })).toBe(0.25)
+    expect(dragRatioOf({ ratio: 3 })).toBe(1)
+    expect(dragRatioOf({ ratio: -1 })).toBe(0)
+    expect(dragRatioOf({ ratio: Number.NaN })).toBeUndefined()
+    expect(dragRatioOf({ ratio: '0.5' })).toBeUndefined()
+    expect(dragRatioOf(null)).toBeUndefined()
+  })
+
+  // The kit has no window for a plugin's $.ui.scroll and refuses it, so its refusal in the
+  // log is what shows that a pointer event reached the hooks module as a scroll request.
+  const scrollRequests = (logs: readonly string[]) => logs.filter(line => /scrollbar drag/.test(line)).length
+
+  test('dragging the thumb asks to scroll on each move until the button comes up', async ($, on) => {
+    const { logs } = engine(on)
+    await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+    for (const n of [1, 2, 3, 4, 5, 6]) await $.tool.call({ tool: OPEN, question: `question ${n}` })
+
+    const ui = await $.ui.mount(sized(5))
+    expect(await thumbRows(ui)).toEqual([0])
+    await ui.pointer({ type: 'down', x: 0, y: 0, button: 'left', in: 'scrollbar-drag' })
+    await ui.pointer({ type: 'move', x: 0, y: 2, button: 'left', in: 'scrollbar-drag' })
+    await ui.pointer({ type: 'move', x: 0, y: 20, button: 'left', in: 'scrollbar-drag' })
+    await ui.pointer({ type: 'up', x: 0, y: 20, button: 'left', in: 'scrollbar-drag' })
+    await ui.pointer({ type: 'move', x: 0, y: 1, in: 'scrollbar-drag' })
+    expect(scrollRequests(logs)).toBe(3)
+    await ui.unmount()
+  })
+
+  test('a hover after a lost release ends the drag', async ($, on) => {
+    const { logs } = engine(on)
+    await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+    for (const n of [1, 2, 3, 4, 5, 6]) await $.tool.call({ tool: OPEN, question: `question ${n}` })
+
+    const ui = await $.ui.mount(sized(5))
+    await ui.pointer({ type: 'down', x: 0, y: 0, button: 'left', in: 'scrollbar-drag' })
+    await ui.pointer({ type: 'move', x: 0, y: 3, in: 'scrollbar-drag' })
+    await ui.pointer({ type: 'move', x: 0, y: 4, in: 'scrollbar-drag' })
+    expect(scrollRequests(logs)).toBe(1)
+    await ui.unmount()
+  })
+
+  test('the desktop keeps the text scrollbar', async ($, on) => {
+    engine(on)
+    await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+    for (const n of [1, 2, 3, 4, 5, 6]) await $.tool.call({ tool: OPEN, question: `question ${n}` })
+
+    const ui = await $.ui.mount({ ...sized(5), surface: 'desktop' } as never)
+    expect(await ui.find({ type: 'Client' })).toBeUndefined()
+    expect(await ui.findAll({ type: 'Text', text: /^[│█]$/ })).toHaveLength(5)
+    await ui.unmount()
+  })
+
+  test('a right click on the scrollbar does nothing', async ($, on) => {
+    const { logs } = engine(on)
+    await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+    for (const n of [1, 2, 3, 4, 5, 6]) await $.tool.call({ tool: OPEN, question: `question ${n}` })
+
+    const ui = await $.ui.mount(sized(5))
+    await ui.pointer({ type: 'down', x: 0, y: 4, button: 'right', in: 'scrollbar-drag' })
+    await ui.pointer({ type: 'move', x: 0, y: 2, button: 'right', in: 'scrollbar-drag' })
+    expect(scrollRequests(logs)).toBe(0)
+    await ui.unmount()
+  })
+
+  test('a wheel scroll keeps the offset the person asked for', async ($, on) => {
+    const { scrolls } = engine(on)
+    await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+    for (const n of [1, 2, 3, 4, 5, 6]) await $.tool.call({ tool: OPEN, question: `question ${n}` })
+
+    const ui = await $.ui.mount(sized(5))
+    await $.ui.scroll(scrolled(3, 5, 40))
+    expect(scrolls.at(-1)).toMatchObject({ offset: 3, origin: 'person' })
+    await ui.unmount()
+  })
+
+  test('a surface without Client draws the scrollbar as text', async ($, on) => {
+    engine(on)
+    await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+    for (const n of [1, 2, 3, 4, 5, 6]) await $.tool.call({ tool: OPEN, question: `question ${n}` })
+
+    const ui = await $.ui.mount({ ...sized(5), surface: 'mobile' } as never)
+    const bar = await ui.find({ type: 'Box', key: 'scrollbar' })
+    expect(bar).toBeDefined()
+    expect(await ui.find({ type: 'Client' })).toBeUndefined()
+    expect(await ui.findAll({ type: 'Text', text: /^[│█]$/ })).toHaveLength(5)
+    await ui.unmount()
+  })
+})
+
+
+
+describe('pinned tabs after a scroll', () => {
+  test('opening a short action after scrolling the list keeps the tabs at the top', async ($, on) => {
+    engine(on)
+    await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+    for (let n = 1; n <= 20; n++) await $.tool.call({ tool: ACTION_OPEN, action: `action ${n}` })
+
+    const ui = await $.ui.mount(sized(20))
+    await ui.press({ key: 'nav-actions' })
+    await ui.redraw(sized(20, 15).props)
+    expect((await ui.find({ type: 'Box', key: 'header' }))?.props).toMatchObject({ top: 15 })
+    await ui.press({ key: 'a-14' })
+    expect((await ui.find({ type: 'Box', key: 'header' }))?.props).toMatchObject({ top: 0 })
+    await ui.unmount()
+  })
+
+  test('the tabs never sit below the last row the window can show', () => {
+    expect(pinnedOffsetOf({ offset: 15, bodyRows: 20, contentRows: 12 })).toBe(0)
+    expect(pinnedOffsetOf({ offset: 15, bodyRows: 20, contentRows: 30 })).toBe(10)
+    expect(pinnedOffsetOf({ offset: 4, bodyRows: 20, contentRows: 30 })).toBe(4)
+  })
+
+  // The kit has no window for a plugin's $.ui.scroll and refuses it: the refusal in the log is
+  // what shows the request was made.
+  const topRequests = (logs: readonly string[]) => logs.filter(line => /top of the new view/.test(line)).length
+
+  test('a new view asks to start at its top only when the pane was scrolled', async ($, on) => {
+    const { logs } = engine(on)
+    await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+    for (let n = 1; n <= 20; n++) await $.tool.call({ tool: ACTION_OPEN, action: `action ${n}` })
+
+    const ui = await $.ui.mount(sized(20))
+    await ui.press({ key: 'nav-actions' })
+    await ui.press({ key: 'a-1' })
+    expect(topRequests(logs)).toBe(0)
+    await ui.press({ key: 'back-actions' })
+    await ui.redraw(sized(20, 15).props)
+    await ui.press({ key: 'a-14' })
+    expect(topRequests(logs)).toBe(1)
+    await ui.unmount()
   })
 })
