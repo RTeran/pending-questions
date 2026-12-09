@@ -9,7 +9,10 @@ export type Question = {
   askedAt: string
   draft?: string
   queuedAt?: string
+  outcome?: Outcome
 }
+
+export type Outcome = 'answered' | 'done' | 'cancelled'
 
 export type Action = {
   n: number
@@ -17,7 +20,9 @@ export type Action = {
   context: string
   url?: string
   askedAt: string
+  draft?: string
   queuedAt?: string
+  outcome?: Outcome
 }
 
 export type TasksSource = {

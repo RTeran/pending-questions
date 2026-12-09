@@ -1,7 +1,8 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface as Engine, PromptSubmitInput, Register, RenderNode } from 'claude-code'
 
-import type { Action, ChainState, Option, Question, ScrollCache, Section, TasksSource, Unseen, View } from '../types'
+import type { ScrollbarProps } from './scrollbar'
+import type { Action, ChainState, Option, Outcome, Question, ScrollCache, Section, TasksSource, Unseen, View } from '../types'
 
 const PANE = 'pending-questions'
 const TITLE = 'Agent inbox'
@@ -47,6 +48,10 @@ const scroll = atom({ plugin: 'pending-questions', key: 'scroll' } as const, { k
   shape: 'scroll-1',
 })
 let drawnKey = ''
+let dragRatio: number | undefined
+let shownOffset = 0
+
+const SCROLLBAR = 'scrollbar-drag'
 
 const pad = (n: number) => String(n).padStart(2, '0')
 
@@ -107,7 +112,13 @@ export const answeredRef = (text: string) => {
   return match ? Number(match[1]) : undefined
 }
 
-export const doneTextOf = (n: number) => `[A${n} · done]`
+const withComment = (head: string, comment: string) => (comment.trim() === '' ? head : `${head} ${comment.trim()}`)
+
+export const doneTextOf = (n: number, comment = '') => withComment(`[A${n} · done]`, comment)
+
+export const cancelTextOf = (kind: 'Q' | 'A', n: number, comment = '') => withComment(`[${kind}${n} · cancelled]`, comment)
+
+export const isCancelText = (text: string) => /^\s*\[[QA]\d+\s*·\s*cancelled\]/.test(text)
 
 export const doneRef = (text: string) => {
   const match = /^\s*\[A(\d+)\b/.exec(text)
@@ -181,7 +192,10 @@ export const listRows = (list: readonly Question[], at: Date, columns: number) =
 
 const ANSWER_FIELD_ROWS = 4
 
-const sentLineOf = (queuedAt: string) => `⏳ Sent at ${clockOf(queuedAt)}: it arrives when the lead ends its turn.`
+const queuedLineOf = (verb: string, queuedAt: string) => `⏳ ${verb} at ${clockOf(queuedAt)}: it arrives when the lead ends its turn.`
+
+const sentLineOf = (queuedAt: string, outcome?: Outcome) =>
+  queuedLineOf(outcome === 'cancelled' ? 'Cancelled' : 'Sent', queuedAt)
 
 export const detailRows = (q: Question, at: Date, columns: number) =>
   stackRows([
@@ -196,13 +210,16 @@ export const detailRows = (q: Question, at: Date, columns: number) =>
           ),
         ]
       : []),
-    q.queuedAt ? rowsOf(sentLineOf(q.queuedAt), columns) : ANSWER_FIELD_ROWS + 1,
+    q.queuedAt ? rowsOf(sentLineOf(q.queuedAt, q.outcome), columns) : ANSWER_FIELD_ROWS + 1,
   ])
 
 const actionHeaderOf = (a: Action, at: Date) =>
   `A${a.n} · ${clockOf(a.askedAt)} · ${ageOf(a.askedAt, at)}${a.queuedAt ? ' · ⏳ queued' : ''}`
 
-const doneLineOf = (queuedAt: string) => `⏳ Marked done at ${clockOf(queuedAt)}: it arrives when the lead ends its turn.`
+const doneLineOf = (queuedAt: string, outcome?: Outcome) =>
+  queuedLineOf(outcome === 'cancelled' ? 'Cancelled' : 'Marked done', queuedAt)
+
+const COMMENT_FIELD_ROWS = 2
 
 export const actionListRows = (list: readonly Action[], at: Date, columns: number) =>
   stackRows([1, ...(list.length === 0 ? [1] : list.map(a => rowsOf(actionHeaderOf(a, at), columns) + rowsOf(a.action, columns)))])
@@ -213,7 +230,7 @@ export const actionDetailRows = (a: Action, at: Date, columns: number) =>
     rowsOf(`A${a.n} · asked ${stampOf(a.askedAt)} · ${ageOf(a.askedAt, at)}`, columns) + rowsOf(a.action, columns),
     ...(a.context !== '' ? [rowsOf(a.context, columns)] : []),
     ...(a.url ? [rowsOf(a.url, columns)] : []),
-    a.queuedAt ? rowsOf(doneLineOf(a.queuedAt), columns) : 1,
+    a.queuedAt ? rowsOf(doneLineOf(a.queuedAt, a.outcome), columns) : COMMENT_FIELD_ROWS + 1,
   ])
 
 export const normalize = (text: string) => {
@@ -317,6 +334,14 @@ export const summarizeChange = (prev: string, next: string): TasksChange => {
     text: all.join(', '),
   }
 }
+
+export const dragRatioOf = (data: unknown) => {
+  const ratio = (data as { ratio?: unknown } | null)?.ratio
+  return typeof ratio === 'number' && Number.isFinite(ratio) ? Math.min(1, Math.max(0, ratio)) : undefined
+}
+
+export const pinnedOffsetOf = ({ offset, bodyRows, contentRows }: { offset: number; bodyRows: number; contentRows: number }) =>
+  Math.max(0, Math.min(offset, contentRows - bodyRows))
 
 export type Thumb = { start: number; size: number }
 
@@ -516,7 +541,7 @@ async function restoreLists($: Engine, keys: { open: string; actions: string }) 
   if ((await read($, questions)).length === 0) {
     const stored = await $.store.get(keys.open)
     if (isQuestionList(stored) && stored.length > 0) {
-      await update($, questions, () => stored.map(({ queuedAt: _, ...q }) => q))
+      await update($, questions, () => stored.map(({ queuedAt: _, outcome: __, ...q }) => q))
     } else if (stored !== undefined && !isQuestionList(stored)) {
       logDebug($, `the stored questions are in an unknown shape and were not restored`)
     }
@@ -524,7 +549,7 @@ async function restoreLists($: Engine, keys: { open: string; actions: string }) 
   if ((await read($, actions)).length === 0) {
     const stored = await $.store.get(keys.actions)
     if (isActionList(stored) && stored.length > 0) {
-      await update($, actions, () => stored.map(({ queuedAt: _, ...a }) => a))
+      await update($, actions, () => stored.map(({ queuedAt: _, outcome: __, ...a }) => a))
     } else if (stored !== undefined && !isActionList(stored)) {
       logDebug($, `the stored actions are in an unknown shape and were not restored`)
     }
@@ -594,9 +619,27 @@ export const effectiveSectionOf = (preferred: Section, questionCount: number, ac
   return hasContent[preferred] ? preferred : SECTION_ORDER.find(section => hasContent[section])
 }
 
+export const viewKeyOf = (shown: View) => ('n' in shown ? `${shown.kind}:${shown.n}` : shown.kind)
+
+// A new view starts at its top, as a new page does; the offset of the one before means nothing there.
+async function setView($: Engine, next: (current: View) => View) {
+  let isChanged = false
+  await update($, view, current => {
+    const shown = next(current)
+    isChanged = viewKeyOf(shown) !== viewKeyOf(current)
+    return shown
+  })
+  if (!isChanged || shownOffset === 0) return
+  try {
+    await $.ui.scroll({ to: 'start', in: PANE })
+  } catch (error) {
+    logDebug($, `the pane did not scroll to the top of the new view: ${String(error)}`)
+  }
+}
+
 async function openSection($: Engine, section: Section) {
   await update($, unseen, marks => ({ ...marks, [section]: false }))
-  await update($, view, () => VIEW_OF[section])
+  await setView($, () => VIEW_OF[section])
 }
 
 // A section the human picked stays shown even when empty; only when its content goes away on its
@@ -613,13 +656,13 @@ async function settleView($: Engine, changed?: Section) {
       (await read($, actions)).length,
       hasTasksContent(await read($, tasks)),
     ) ?? preferred
-  if (shown !== preferred) await update($, view, () => VIEW_OF[shown])
+  if (shown !== preferred) await setView($, () => VIEW_OF[shown])
   await update($, unseen, marks => (marks[shown] ? { ...marks, [shown]: false } : marks))
 }
 
 async function leaveDetail($: Engine, kind: 'question' | 'action', n: number) {
   let isLeft = false
-  await update($, view, current => {
+  await setView($, current => {
     isLeft = current.kind === kind && current.n === n
     return isLeft ? VIEW_OF[sectionOf(current)] : current
   })
@@ -684,32 +727,41 @@ async function removeAction($: Engine, n: number) {
   return true
 }
 
-async function resolveAction($: Engine, n: number) {
-  if (await removeAction($, n)) $.ui.toast(`A${n} done.`)
+async function resolveAction($: Engine, n: number, outcome: Outcome = 'done') {
+  if (await removeAction($, n)) $.ui.toast(`A${n} ${outcome === 'cancelled' ? 'cancelled' : 'done'}.`)
 }
 
-async function markDone($: Engine, n: number) {
+function setActionDraft($: Engine, n: number, draft: string) {
+  return update($, actions, all => all.map(a => (a.n === n ? { ...a, draft } : a)))
+}
+
+async function finishAction($: Engine, n: number, outcome: 'done' | 'cancelled', comment = '') {
+  const isDone = outcome === 'done'
   let isSent = false
   try {
     const a = (await read($, actions)).find(one => one.n === n)
     if (!a || a.queuedAt) return
-    await update($, actions, all => all.map(one => (one.n === n ? { ...one, queuedAt: new Date().toISOString() } : one)))
+    await update($, actions, all =>
+      all.map(one => (one.n === n ? { ...one, draft: comment, queuedAt: new Date().toISOString(), outcome } : one)),
+    )
     await openSection($, 'actions')
     await save($)
-    await $.prompt.submit({ text: doneTextOf(n), asUser: true })
+    await $.prompt.submit({ text: isDone ? doneTextOf(n, comment) : cancelTextOf('A', n, comment), asUser: true })
     isSent = true
-    await resolveAction($, n)
+    await resolveAction($, n, outcome)
   } catch (error) {
+    const what = isDone ? `marked done` : `cancelled`
     if (isSent) {
-      logDebug($, `A${n} was marked done but the pane did not catch up: ${String(error)}`)
+      logDebug($, `A${n} was ${what} but the pane did not catch up: ${String(error)}`)
       if (!(await dropAction($, n))) await unqueueAction($, n)
       return
     }
-    logDebug($, `A${n} could not be marked done: ${String(error)}`)
+    logDebug($, `A${n} could not be ${what}: ${String(error)}`)
+    const verb = isDone ? `mark A${n} as done` : `cancel A${n}`
     $.ui.toast(
       (await unqueueAction($, n))
-        ? `Could not mark A${n} as done. It is still pending.`
-        : `Could not mark A${n} as done, and its Done button could not be reset. Restart the session to try again.`,
+        ? `Could not ${verb}. It is still pending.`
+        : `Could not ${verb}, and its ${isDone ? 'Done button' : 'Cancel button'} could not be reset. Restart the session to try again.`,
     )
   }
 }
@@ -732,7 +784,7 @@ async function dropAction($: Engine, n: number) {
 
 async function unqueueAction($: Engine, n: number) {
   try {
-    await update($, actions, all => all.map(one => (one.n === n ? { ...one, queuedAt: undefined } : one)))
+    await update($, actions, all => all.map(one => (one.n === n ? { ...one, queuedAt: undefined, outcome: undefined } : one)))
   } catch (error) {
     logDebug($, `A${n} could not be put back as pending: ${String(error)}`)
     return false
@@ -745,7 +797,7 @@ async function unqueueAction($: Engine, n: number) {
   return true
 }
 
-async function resolveQuestion($: Engine, n: number) {
+async function resolveQuestion($: Engine, n: number, outcome: Outcome = 'answered') {
   let isRemoved = false
   await update($, questions, all => {
     isRemoved = all.some(q => q.n === n)
@@ -754,42 +806,47 @@ async function resolveQuestion($: Engine, n: number) {
   if (!isRemoved) return
   await leaveDetail($, 'question', n)
   await save($)
-  $.ui.toast(`Q${n} answered.`)
+  $.ui.toast(`Q${n} ${outcome === 'cancelled' ? 'cancelled' : 'answered'}.`)
 }
 
 function setDraft($: Engine, n: number, draft: string) {
   return update($, questions, all => all.map(q => (q.n === n ? { ...q, draft } : q)))
 }
 
-async function send($: Engine, n: number, raw: string) {
+async function finishQuestion($: Engine, n: number, outcome: 'answered' | 'cancelled', raw = '') {
+  const isAnswer = outcome === 'answered'
   let isSent = false
   try {
     const answer = raw.trim()
     const q = (await read($, questions)).find(one => one.n === n)
     if (!q || q.queuedAt) return
-    if (answer === '') {
+    if (isAnswer && answer === '') {
       $.ui.toast('Write an answer or pick an option before sending.')
       return
     }
     await update($, questions, all =>
-      all.map(one => (one.n === n ? { ...one, draft: answer, queuedAt: new Date().toISOString() } : one)),
+      all.map(one =>
+        one.n === n ? { ...one, ...(isAnswer ? { draft: answer } : {}), queuedAt: new Date().toISOString(), outcome } : one,
+      ),
     )
     await openSection($, 'questions')
     await save($)
-    await $.prompt.submit({ text: answerTextOf(q, answer), asUser: true })
+    await $.prompt.submit({ text: isAnswer ? answerTextOf(q, answer) : cancelTextOf('Q', n), asUser: true })
     isSent = true
-    await resolveQuestion($, n)
+    await resolveQuestion($, n, outcome)
   } catch (error) {
+    const what = isAnswer ? `the answer to Q${n}` : `the cancellation of Q${n}`
     if (isSent) {
-      logDebug($, `the answer to Q${n} was sent but the pane did not catch up: ${String(error)}`)
+      logDebug($, `${what} was sent but the pane did not catch up: ${String(error)}`)
       if (!(await dropQuestion($, n))) await unqueueQuestion($, n)
       return
     }
-    logDebug($, `the answer to Q${n} could not be sent: ${String(error)}`)
+    logDebug($, `${what} could not be sent: ${String(error)}`)
+    const verb = isAnswer ? `send the answer to Q${n}` : `cancel Q${n}`
     $.ui.toast(
       (await unqueueQuestion($, n))
-        ? `Could not send the answer to Q${n}. It is still pending.`
-        : `Could not send the answer to Q${n}, and its answer field could not be reset. Restart the session to try again.`,
+        ? `Could not ${verb}. It is still pending.`
+        : `Could not ${verb}, and its answer field could not be reset. Restart the session to try again.`,
     )
   }
 }
@@ -812,7 +869,7 @@ async function dropQuestion($: Engine, n: number) {
 
 async function unqueueQuestion($: Engine, n: number) {
   try {
-    await update($, questions, all => all.map(one => (one.n === n ? { ...one, queuedAt: undefined } : one)))
+    await update($, questions, all => all.map(one => (one.n === n ? { ...one, queuedAt: undefined, outcome: undefined } : one)))
   } catch (error) {
     logDebug($, `Q${n} could not be put back as pending: ${String(error)}`)
     return false
@@ -1108,6 +1165,7 @@ export const register: Register = (on, options) => {
         'A question or decision you cannot go on without, or whose answer would change what you are about to do, is not secondary: ask it with AskUserQuestion, which stops the session until the human answers, and do not register it here as well.',
         'The pane keeps the question, with the date and time it was asked, until the human answers.',
         'The answer arrives as a user message starting with "[Q<n> · asked <date>]"; it may arrive while you are busy with something else.',
+        'If the human cancels the question instead, a user message "[Q<n> · cancelled]" arrives: stop waiting for it, go on with your best judgment, and do not ask it again unless you truly cannot go on without it.',
         'Mention the returned Q<n> when you refer to the question in your replies.',
         'Write question, context and option labels in the language the human uses.',
         'Only the main session or the team lead calls this. A subagent or teammate never does: it returns the question to the agent that started it or sends it to the lead, and that session registers it.',
@@ -1155,6 +1213,8 @@ export const register: Register = (on, options) => {
         'Register it, then keep working on whatever does not depend on it.',
         'The pane keeps the action, with the date and time it was registered, until the human marks it done.',
         'When it is done, a user message starting with "[A<n> · done]" arrives; it may arrive while you are busy with something else.',
+        'If the human cancels it instead, the message starts with "[A<n> · cancelled]": the human will not do it, so stop waiting for it and adapt.',
+        'Either message may carry a comment from the human after the bracket; read it and act on it.',
         'Mention the returned A<n> when you refer to the action in your replies.',
         'Write the action and its context in the language the human uses.',
         'Only the main session or the team lead calls this. A subagent or teammate never does: it returns the action to the agent that started it or sends it to the lead, and that session registers it.',
@@ -1355,19 +1415,38 @@ export const register: Register = (on, options) => {
     if (!isLead || e.command || !ANSWER_ORIGINS.has(e.origin.kind)) return result
     try {
       await keysOf($)
+      const isCancel = isCancelText(e.text)
       const n = answeredRef(e.text)
-      if (n !== undefined) await resolveQuestion($, n)
+      if (n !== undefined) await resolveQuestion($, n, isCancel ? 'cancelled' : 'answered')
       const done = doneRef(e.text)
-      if (done !== undefined) await resolveAction($, done)
+      if (done !== undefined) await resolveAction($, done, isCancel ? 'cancelled' : 'done')
     } catch (error) {
       logDebug($, `a reply could not close its item: ${String(error)}`)
     }
     return result
   }).catch(($, e, next) => next(e))
 
+  on('ui.message', { component: 'Pane', requestId: PANE }, async ($, e, next) => {
+    const ratio = e.element === SCROLLBAR ? dragRatioOf(e.data) : undefined
+    if (ratio === undefined) return next(e)
+    dragRatio = ratio
+    try {
+      await $.ui.scroll({ to: 'start', in: PANE })
+    } catch (error) {
+      logDebug($, `the scrollbar drag did not move the pane: ${String(error)}`)
+    } finally {
+      dragRatio = undefined
+    }
+    return next(e)
+  })
+
   on('ui.scroll', { component: 'Pane', requestId: PANE }, async ($, e, next) => {
     const key = drawnKey
-    const result = await next(e)
+    const ratio = e.origin.kind === 'plugin' ? dragRatio : undefined
+    if (e.origin.kind === 'plugin') dragRatio = undefined
+    const result = await next(
+      ratio === undefined ? e : { ...e, offset: Math.round(ratio * Math.max(0, e.contentRows - e.bodyRows)) },
+    )
     if (key === '') return result
     const cached = await read($, scroll)
     if (cached.key !== key || cached.contentRows !== e.contentRows) {
@@ -1377,7 +1456,9 @@ export const register: Register = (on, options) => {
   })
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
-    const { Box, Text, Button, Input, Markdown } = $.ui.resolve(e)
+    const elements = $.ui.resolve(e)
+    const { Box, Text, Button, Input, Markdown } = elements
+    const Client = e.surface === 'terminal' && 'Client' in elements ? elements.Client : undefined
     const list = await read($, questions)
     const todo = await read($, actions)
     const source = await read($, tasks)
@@ -1396,8 +1477,10 @@ export const register: Register = (on, options) => {
       header?: { rows: number; node: RenderNode },
     ) => {
       drawnKey = `${key}:${columns}`
-      const { offset, bodyRows } = e.props.scroll
+      const { bodyRows } = e.props.scroll
       const contentRows = cached.key === drawnKey ? cached.contentRows : estimate
+      const offset = pinnedOffsetOf({ offset: e.props.scroll.offset, bodyRows, contentRows })
+      shownOffset = offset
       const thumb = thumbOf({ offset, bodyRows, contentRows })
       const pinnedRows = header ? header.rows + 1 : 0
       const isPinned = header !== undefined && bodyRows > pinnedRows
@@ -1427,7 +1510,16 @@ export const register: Register = (on, options) => {
           )}
           {thumb && (
             <Box key="scrollbar" position="absolute" right={0} top={offset} height={bodyRows} flexDirection="column">
-              {Array.from({ length: bodyRows }, (_, row) =>
+              {Client ? (
+                <Client
+                  key={SCROLLBAR}
+                  module="./scrollbar.tsx"
+                  width={1}
+                  height={bodyRows}
+                  props={{ rows: bodyRows, start: thumb.start, size: thumb.size } satisfies ScrollbarProps}
+                />
+              ) : (
+                Array.from({ length: bodyRows }, (_, row) =>
                 row >= thumb.start && row < thumb.start + thumb.size ? (
                   <Text key={`scrollbar-${row}`}>█</Text>
                 ) : (
@@ -1435,6 +1527,7 @@ export const register: Register = (on, options) => {
                     │
                   </Text>
                 ),
+                )
               )}
             </Box>
           )}
@@ -1568,11 +1661,41 @@ export const register: Register = (on, options) => {
             {openAction.context !== '' && <Text dimColor>{openAction.context}</Text>}
             {openAction.url && <Text color="suggestion">{openAction.url}</Text>}
             {openAction.queuedAt ? (
-              <Text color="warning">{doneLineOf(openAction.queuedAt)}</Text>
+              <Text color="warning">{doneLineOf(openAction.queuedAt, openAction.outcome)}</Text>
             ) : (
-              <Button key="action-done" variant="primary" onPress={() => void markDone($, n)}>
-                Done
-              </Button>
+              <Box flexDirection="column">
+                <Input
+                  key={`action-comment-${n}`}
+                  label="Comment"
+                  placeholder="Optional: a note for the agent"
+                  rows={COMMENT_FIELD_ROWS}
+                  value={openAction.draft ?? ''}
+                  submitLabel="done"
+                  onInput={value => void setActionDraft($, n, value)}
+                  onSubmit={value => void finishAction($, n, 'done', value)}
+                />
+                <Box flexDirection="row" gap={1}>
+                  <Button
+                    key="action-done"
+                    variant="primary"
+                    onPress={async () => {
+                      const a = (await read($, actions)).find(one => one.n === n)
+                      void finishAction($, n, 'done', a?.draft ?? '')
+                    }}
+                  >
+                    Done
+                  </Button>
+                  <Button
+                    key="action-cancel"
+                    onPress={async () => {
+                      const a = (await read($, actions)).find(one => one.n === n)
+                      void finishAction($, n, 'cancelled', a?.draft ?? '')
+                    }}
+                  >
+                    Cancel action
+                  </Button>
+                </Box>
+              </Box>
             )}
           </Box>,
         )
@@ -1592,7 +1715,7 @@ export const register: Register = (on, options) => {
                       {a.queuedAt ? ' · ⏳ queued' : ''}
                     </Text>
                   </Text>
-                  <Button key={`a-${a.n}`} plain onPress={() => void update($, view, () => ({ kind: 'action', n: a.n }) as View)}>
+                  <Button key={`a-${a.n}`} plain onPress={() => void setView($, () => ({ kind: 'action', n: a.n }))}>
                     <Text wrap="wrap">{a.action}</Text>
                   </Button>
                 </Box>
@@ -1634,7 +1757,7 @@ export const register: Register = (on, options) => {
             </Box>
           )}
           {open.queuedAt ? (
-            <Text color="warning">{sentLineOf(open.queuedAt)}</Text>
+            <Text color="warning">{sentLineOf(open.queuedAt, open.outcome)}</Text>
           ) : (
             <Box flexDirection="column">
               <Input
@@ -1646,7 +1769,7 @@ export const register: Register = (on, options) => {
                 submitLabel="send"
                 autoFocus
                 onInput={value => void setDraft($, n, value)}
-                onSubmit={value => void send($, n, value)}
+                onSubmit={value => void finishQuestion($, n, 'answered', value)}
               />
               <Box flexDirection="row" gap={1}>
                 <Button
@@ -1654,7 +1777,7 @@ export const register: Register = (on, options) => {
                   variant="primary"
                   onPress={async () => {
                     const q = (await read($, questions)).find(one => one.n === n)
-                    await send($, n, q?.draft ?? '')
+                    await finishQuestion($, n, 'answered', q?.draft ?? '')
                   }}
                 >
                   Send
@@ -1667,6 +1790,9 @@ export const register: Register = (on, options) => {
                   }}
                 >
                   Send now (to chat)
+                </Button>
+                <Button key="question-cancel" onPress={() => void finishQuestion($, n, 'cancelled')}>
+                  Cancel question
                 </Button>
               </Box>
             </Box>
@@ -1695,7 +1821,7 @@ export const register: Register = (on, options) => {
                     {q.queuedAt ? ' · ⏳ queued' : ''}
                   </Text>
                 </Text>
-                <Button key={`q-${q.n}`} plain onPress={() => void update($, view, () => ({ kind: 'question', n: q.n }) as View)}>
+                <Button key={`q-${q.n}`} plain onPress={() => void setView($, () => ({ kind: 'question', n: q.n }))}>
                   <Text wrap="wrap">{q.question}</Text>
                 </Button>
               </Box>

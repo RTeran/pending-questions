@@ -27,7 +27,10 @@ is not shown. When nothing is pending, the pane says so.
   and send it. The answer reaches the agent as `[Q3 · asked 2026-11-11 10:42] your answer`.
 - **Send** sends it as a new turn once the agent is idle. **Send now (to chat)** puts it in the
   prompt box, so pressing Enter delivers it into the agent's running turn.
-- An answer typed in the chat that starts with `[Q3` closes the question too.
+- **Cancel question** drops a question you won't answer. The agent receives `[Q3 · cancelled]`
+  and goes on without it.
+- An answer typed in the chat that starts with `[Q3` closes the question too, and `[Q3 · cancelled]`
+  cancels it.
 - `question_close` removes a question that no longer matters.
 
 ## Actions
@@ -39,7 +42,11 @@ something by hand, provide a credential.
   is one. Actions are numbered on their own: `A1`, `A2`…
 - Open an action to see its details and press **Done** when you have done it. The agent receives
   `[A2 · done]`.
-- A message typed in the chat that starts with `[A2` marks the action done too.
+- **Cancel action** drops an action you won't do. The agent receives `[A2 · cancelled]`.
+- The optional **Comment** field adds a note for the agent to either one:
+  `[A2 · done] merged, but CI was red`.
+- A message typed in the chat that starts with `[A2` marks the action done too, and
+  `[A2 · cancelled]` cancels it.
 - `action_close` removes an action that was done elsewhere or no longer matters.
 
 ## Tasks
@@ -96,6 +103,8 @@ format. Two kinds of file are understood:
   away on its own, the pane moves to the first tab that still has something.
 - The tabs stay at the top of the pane while you scroll its content, with a thin line under them.
   In a pane too short for that, they scroll with the content.
+- In the terminal you can drag the scrollbar as in a browser, or click its track to move the thumb
+  there. Other surfaces show the scrollbar without dragging.
 
 ## Notifications
 
