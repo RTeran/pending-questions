@@ -69,7 +69,9 @@ The Tasks section has two tabs of its own: **List**, open by default, and **Flow
 
 ### List
 
-**Edit** opens the tasks file in Visual Studio Code. The pane picks up what you save.
+**Edit** opens only the tasks file, in a new Visual Studio Code window. The pane picks up what you
+save. If VS Code was closed with an unsaved workspace, it restores that workspace first and opens the
+file in it.
 
 The list shows the file where the agent keeps its task list. The file has no required
 format. Two kinds of file are understood:
@@ -122,7 +124,8 @@ format. Two kinds of file are understood:
   says so. A tab you open stays open even when empty; when the last item of the shown tab goes
   away on its own, the pane moves to the first tab that still has something.
 - The tabs stay at the top of the pane while you scroll its content, with a thin line under them.
-  In a pane too short for that, they scroll with the content.
+  In a pane too short for that, they scroll with the content. In the terminal, a row under the
+  content counts the rows above and below.
 - In the terminal you can drag the scrollbar as in a browser, or click its track to move the thumb
   there. Other surfaces show the scrollbar without dragging.
 

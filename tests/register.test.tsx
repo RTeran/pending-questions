@@ -22,6 +22,7 @@ import {
   listRows,
   navRowsOf,
   pinnedOffsetOf,
+  scrollerRowsOf,
   rowsOf,
   spansDays,
   thumbOf,
@@ -567,20 +568,40 @@ describe('pinned tabs', () => {
     expect(navRowsOf(['abcd', 'efg'], 8)).toBe(2)
   })
 
-  test('the tabs stay at the top of the window while the body scrolls', async ($, on) => {
+  test('in the terminal only the body scrolls, and the tabs are drawn the same at any offset', async ($, on) => {
     engine(on)
     await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
     for (const n of [1, 2, 3, 4, 5, 6]) await $.tool.call({ tool: OPEN, question: `question ${n}` })
 
-    const ui = await $.ui.mount(sized(5))
-    expect((await ui.find({ type: 'Box', key: 'header' }))?.props).toMatchObject({ position: 'absolute', top: 0 })
-    expect(await ui.find({ type: 'Box', key: 'header-room' })).toBeDefined()
-
-    await ui.redraw(sized(5, 9).props)
-    expect((await ui.find({ type: 'Box', key: 'header' }))?.props).toMatchObject({ top: 9 })
+    const ui = await $.ui.mount(sized(8))
+    const top = (await ui.find({ type: 'Box', key: 'header' }))?.props
+    expect(top?.position).toBeUndefined()
+    expect((await ui.find({ type: 'Box', key: 'body' }))?.props).toMatchObject({ overflowY: 'scroll' })
     const nav = (await ui.findAll({ type: 'Button' })).filter(b => b.key?.startsWith('nav-'))
     expect(nav.map(b => b.key).sort()).toEqual(['nav-actions', 'nav-questions', 'nav-tasks'])
+
+    await ui.redraw(sized(8, 9).props)
+    const { children: _, ...before } = top as Record<string, unknown>
+    const { children: __, ...after } = (await ui.find({ type: 'Box', key: 'header' }))?.props as Record<string, unknown>
+    expect(after).toEqual(before)
     await ui.unmount()
+  })
+
+  test('a surface that scrolls the whole tree keeps the tabs at the offset', async ($, on) => {
+    engine(on)
+    await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+    for (const n of [1, 2, 3, 4, 5, 6]) await $.tool.call({ tool: OPEN, question: `question ${n}` })
+
+    const ui = await $.ui.mount({ ...sized(5, 9), surface: 'desktop' } as never)
+    expect((await ui.find({ type: 'Box', key: 'header' }))?.props).toMatchObject({ position: 'absolute', top: 9 })
+    expect(await ui.find({ type: 'Box', key: 'header-room' })).toBeDefined()
+    expect(await ui.find({ type: 'Box', key: 'body' })).toBeUndefined()
+    await ui.unmount()
+  })
+
+  test('the scrolling body gives a row to the count under it only when it overflows', () => {
+    expect(scrollerRowsOf(26, 85)).toBe(25)
+    expect(scrollerRowsOf(26, 26)).toBe(26)
   })
 
   test('a pane too short for the tabs keeps them in the flow', async ($, on) => {
@@ -601,14 +622,14 @@ describe('scrollbar', () => {
     await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
     for (const n of [1, 2, 3, 4, 5, 6]) await $.tool.call({ tool: OPEN, question: `question ${n}` })
 
-    const ui = await $.ui.mount(sized(5))
+    const ui = await $.ui.mount(sized(8))
     const bar = await ui.find({ type: 'Box', key: 'scrollbar' })
-    expect(bar?.props).toMatchObject({ position: 'absolute', right: 0, top: 0, height: 5 })
+    expect(bar?.props).toMatchObject({ position: 'absolute', right: 0, top: 2, height: 5 })
     expect(await ui.findAll({ type: 'Text', text: /^[│█]$/, in: 'scrollbar-drag' })).toHaveLength(5)
     expect(await thumbRows(ui)).toEqual([0])
 
-    await ui.redraw(sized(5, 14).props)
-    expect((await ui.find({ type: 'Box', key: 'scrollbar' }))?.props).toMatchObject({ top: 14 })
+    await ui.redraw(sized(8, 14).props)
+    expect((await ui.find({ type: 'Box', key: 'scrollbar' }))?.props).toMatchObject({ top: 2 })
     expect(await thumbRows(ui)).toEqual([4])
     await ui.unmount()
   })
@@ -641,9 +662,9 @@ describe('scrollbar', () => {
     await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
     for (const n of [1, 2, 3, 4, 5, 6]) await $.tool.call({ tool: OPEN, question: `question ${n}` })
 
-    const ui = await $.ui.mount(sized(5))
+    const ui = await $.ui.mount(sized(8))
     await $.ui.scroll(scrolled(12, 5, 40))
-    await ui.redraw(sized(5, 12).props)
+    await ui.redraw(sized(8, 12).props)
     expect(await thumbRows(ui)).toEqual([1])
     await ui.unmount()
   })
@@ -653,10 +674,10 @@ describe('scrollbar', () => {
     await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
     for (const n of [1, 2, 3, 4, 5, 6]) await $.tool.call({ tool: OPEN, question: `question ${n}` })
 
-    const ui = await $.ui.mount(sized(5))
+    const ui = await $.ui.mount(sized(8))
     await $.ui.scroll(scrolled(12, 5, 40))
     for (const n of [2, 3, 4, 5, 6]) await $.tool.call({ tool: CLOSE, n })
-    await ui.redraw(sized(5, 0).props)
+    await ui.redraw(sized(8, 0).props)
     expect(await ui.find({ type: 'Box', key: 'scrollbar' })).toBeUndefined()
     await ui.unmount()
   })
@@ -902,9 +923,9 @@ describe('scrollbar cache', () => {
     await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
     for (const n of [1, 2, 3, 4, 5, 6]) await $.tool.call({ tool: OPEN, question: `question ${n}` })
 
-    const ui = await $.ui.mount(sized(5))
+    const ui = await $.ui.mount(sized(8))
     await $.ui.scroll(scrolled(12, 5, 40))
-    await ui.redraw({ ...sized(5, 14).props, bodyColumns: 50 })
+    await ui.redraw({ ...sized(8, 14).props, bodyColumns: 50 })
     expect(await thumbRows(ui)).toEqual([4])
     await ui.unmount()
   })
@@ -914,11 +935,11 @@ describe('scrollbar cache', () => {
     await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
     for (const n of [1, 2, 3, 4, 5, 6]) await $.tool.call({ tool: OPEN, question: `question ${n}` })
 
-    const ui = await $.ui.mount(sized(5))
+    const ui = await $.ui.mount(sized(8))
     await $.ui.scroll(scrolled(12, 5, 40))
-    await ui.redraw(sized(5, 0).props)
+    await ui.redraw(sized(8, 0).props)
     await ui.press({ key: 'q-1' })
-    expect(await thumbRows(ui)).toEqual([0, 1])
+    expect(await thumbRows(ui)).toEqual([0, 1, 2])
     await ui.unmount()
   })
 })
@@ -2492,12 +2513,12 @@ describe('scrollbar drag', () => {
 
 
 describe('pinned tabs after a scroll', () => {
-  test('opening a short action after scrolling the list keeps the tabs at the top', async ($, on) => {
+  test('opening a short action after scrolling the list keeps the tabs at the top where the whole tree scrolls', async ($, on) => {
     engine(on)
     await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
     for (let n = 1; n <= 20; n++) await $.tool.call({ tool: ACTION_OPEN, action: `action ${n}` })
 
-    const ui = await $.ui.mount(sized(20))
+    const ui = await $.ui.mount({ ...sized(20), surface: 'desktop' } as never)
     await ui.press({ key: 'nav-actions' })
     await ui.redraw(sized(20, 15).props)
     expect((await ui.find({ type: 'Box', key: 'header' }))?.props).toMatchObject({ top: 15 })
@@ -2607,12 +2628,13 @@ describe('Tasks tabs', () => {
       await ui.press({ key: tab })
       await settle()
       expect(await thumbRows(ui)).toContain(0)
-      await $.ui.scroll(scrolled(50, 20, 70))
+      await $.ui.scroll(scrolled(50, 15, 65))
       await ui.redraw(wide(20, 50).props)
-      expect((await ui.find({ type: 'Box', key: 'header' }))?.props).toMatchObject({ position: 'absolute', top: 50 })
+      expect((await ui.find({ type: 'Box', key: 'header' }))?.props.position).toBeUndefined()
+      expect((await ui.find({ type: 'Box', key: 'body' }))?.props).toMatchObject({ overflowY: 'scroll' })
       expect(await ui.find({ type: 'Box', key: 'subnav' })).toBeDefined()
-      expect((await ui.find({ type: 'Box', key: 'header-room' }))?.props).toMatchObject({ height: 4 })
-      expect(await thumbRows(ui)).toContain(19)
+      expect((await ui.find({ type: 'Box', key: 'scrollbar' }))?.props).toMatchObject({ top: 4, height: 15 })
+      expect(await thumbRows(ui)).toContain(14)
       await ui.unmount()
     }
   })
@@ -2679,19 +2701,19 @@ describe('Tasks tabs', () => {
     await ui.unmount()
   })
 
-  test('Edit opens the tasks file in VS Code', async ($, on) => {
+  test('Edit opens only the tasks file, in a new VS Code window', async ($, on) => {
     const { editorRuns, toasts, failingEditors } = await start($ as never, on)
     const ui = await $.ui.mount(wide(40))
     await ui.press({ key: 'nav-tasks' })
     await ui.press({ key: 'tasks-edit' })
     await settle()
-    expect(editorRuns).toEqual([['/usr/bin/open', '-a', 'Visual Studio Code', '/repo/TASKS.md']])
-    failingEditors.add('/usr/bin/open')
+    expect(editorRuns).toEqual([['code', '--new-window', '/repo/TASKS.md']])
+    failingEditors.add('code')
     await ui.press({ key: 'tasks-edit' })
     await settle()
-    expect(editorRuns.at(-1)).toEqual(['code', '/repo/TASKS.md'])
+    expect(editorRuns.at(-1)).toEqual(['/usr/bin/open', '-n', '-a', 'Visual Studio Code', '--args', '--new-window', '/repo/TASKS.md'])
     expect(toasts).toEqual([])
-    failingEditors.add('code')
+    failingEditors.add('/usr/bin/open')
     await ui.press({ key: 'tasks-edit' })
     await settle()
     expect(toasts).toEqual(['Could not open VS Code. Is it installed?'])
