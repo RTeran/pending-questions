@@ -347,6 +347,9 @@ export const dragRatioOf = (data: unknown) => {
 export const pinnedOffsetOf = ({ offset, bodyRows, contentRows }: { offset: number; bodyRows: number; contentRows: number }) =>
   Math.max(0, Math.min(offset, contentRows - bodyRows))
 
+// The engine keeps one row under a scrolling Box that overflows, for its count of the rows below.
+export const scrollerRowsOf = (roomRows: number, contentRows: number) => (contentRows > roomRows ? roomRows - 1 : roomRows)
+
 export type Thumb = { start: number; size: number }
 
 export const thumbOf = ({ offset, bodyRows, contentRows }: { offset: number; bodyRows: number; contentRows: number }) => {
@@ -1082,7 +1085,11 @@ async function refreshOnWrite($: Engine, sound: Sound, filePath: unknown) {
   }
 }
 
-const OPEN_IN_VSCODE: readonly (readonly string[])[] = [['/usr/bin/open', '-a', 'Visual Studio Code'], ['code']]
+// Without a new window, VS Code adds the file to the last one, beside whatever folder it has open.
+const OPEN_IN_VSCODE: readonly (readonly string[])[] = [
+  ['code', '--new-window'],
+  ['/usr/bin/open', '-n', '-a', 'Visual Studio Code', '--args', '--new-window'],
+]
 
 async function editTasks($: Engine) {
   const { path } = await read($, tasks)
@@ -1593,14 +1600,65 @@ export const register: Register = (on, options) => {
       content: RenderNode,
       header?: { rows: number; node: RenderNode },
     ) => {
-      drawnKey = `${key}:${columns}`
       const { bodyRows } = e.props.scroll
-      const contentRows = cached.key === drawnKey ? cached.contentRows : estimate
-      const offset = pinnedOffsetOf({ offset: e.props.scroll.offset, bodyRows, contentRows })
-      shownOffset = offset
-      const thumb = thumbOf({ offset, bodyRows, contentRows })
       const pinnedRows = header ? header.rows + 1 : 0
-      const isPinned = header !== undefined && bodyRows > pinnedRows
+      const isPinned = header !== undefined && bodyRows > pinnedRows + 1
+      const isNative = isPinned && e.surface === 'terminal'
+      drawnKey = `${key}:${columns}:${isNative ? 'native' : 'whole'}`
+      const contentRows = cached.key === drawnKey ? cached.contentRows : isNative ? estimate : stackRows([header?.rows ?? 0, estimate])
+      const windowRows = isNative ? scrollerRowsOf(bodyRows - pinnedRows, contentRows) : bodyRows
+      const offset = pinnedOffsetOf({ offset: e.props.scroll.offset, bodyRows: windowRows, contentRows })
+      shownOffset = offset
+      const thumb = thumbOf({ offset, bodyRows: windowRows, contentRows })
+      const rule = (
+        <Text key="header-rule" dimColor>
+          {'─'.repeat(columns)}
+        </Text>
+      )
+      const scrollbar = thumb && (
+        <Box
+          key="scrollbar"
+          position="absolute"
+          right={0}
+          top={isNative ? pinnedRows : offset}
+          height={windowRows}
+          flexDirection="column"
+        >
+          {Client ? (
+            <Client
+              key={SCROLLBAR}
+              module="./scrollbar.tsx"
+              width={1}
+              height={windowRows}
+              props={{ rows: windowRows, start: thumb.start, size: thumb.size } satisfies ScrollbarProps}
+            />
+          ) : (
+            Array.from({ length: windowRows }, (_, row) =>
+              row >= thumb.start && row < thumb.start + thumb.size ? (
+                <Text key={`scrollbar-${row}`}>█</Text>
+              ) : (
+                <Text key={`scrollbar-${row}`} dimColor>
+                  │
+                </Text>
+              ),
+            )
+          )}
+        </Box>
+      )
+      if (isNative) {
+        return (
+          <Box flexDirection="column" paddingRight={1}>
+            <Box key="header" flexDirection="column" flexShrink={0}>
+              {header.node}
+              {rule}
+            </Box>
+            <Box key="body" flexDirection="column" overflowY="scroll">
+              {content}
+            </Box>
+            {scrollbar}
+          </Box>
+        )
+      }
       return (
         <Box flexDirection="column" position="relative" paddingRight={1}>
           {isPinned && <Box key="header-room" height={pinnedRows} flexShrink={0} />}
@@ -1620,34 +1678,10 @@ export const register: Register = (on, options) => {
                 ))}
               </Box>
               {header.node}
-              <Text key="header-rule" dimColor>
-                {'─'.repeat(columns)}
-              </Text>
+              {rule}
             </Box>
           )}
-          {thumb && (
-            <Box key="scrollbar" position="absolute" right={0} top={offset} height={bodyRows} flexDirection="column">
-              {Client ? (
-                <Client
-                  key={SCROLLBAR}
-                  module="./scrollbar.tsx"
-                  width={1}
-                  height={bodyRows}
-                  props={{ rows: bodyRows, start: thumb.start, size: thumb.size } satisfies ScrollbarProps}
-                />
-              ) : (
-                Array.from({ length: bodyRows }, (_, row) =>
-                row >= thumb.start && row < thumb.start + thumb.size ? (
-                  <Text key={`scrollbar-${row}`}>█</Text>
-                ) : (
-                  <Text key={`scrollbar-${row}`} dimColor>
-                    │
-                  </Text>
-                ),
-                )
-              )}
-            </Box>
-          )}
+          {scrollbar}
         </Box>
       )
     }
@@ -1706,7 +1740,7 @@ export const register: Register = (on, options) => {
     const page = (key: string, estimate: number, content: RenderNode) =>
       withScrollbar(
         `${key}:nav:${entries.map(entry => entry.text).join('|')}`,
-        stackRows([navRows, estimate]),
+        estimate,
         content,
         { rows: navRows, node: nav },
       )
