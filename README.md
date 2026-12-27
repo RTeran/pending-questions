@@ -51,7 +51,27 @@ something by hand, provide a credential.
 
 ## Tasks
 
-The Tasks section shows the file where the agent keeps its task list. The file has no required
+The Tasks section has two tabs of its own: **List**, open by default, and **Flow**.
+
+### Flow
+
+- Flow draws the steps of `/team-v2`, a multi-agent workflow, and puts each open task in the step it
+  is in. Yellow boxes are the ones that wait for you. Done tasks show as a count.
+- Press a task to see its title and, when the task has one, a link to ClickUp. Press it again, or
+  `×`, to close it.
+- The tasks come from `.agents/tasks/<id>/task.json` in the project root and in the folders directly
+  under it (the first 50). The title is the first `# ` heading of the `spec.md` beside it, and the
+  link is the `clickup` field of `task.json`. Tasks that are only in the tasks file do not show here.
+- The files are read when you open the tab and every 5 seconds while it is shown.
+- The drawing needs 68 columns. In a narrower pane the steps stack in one column and the arrows
+  become notes such as `fails: back to 4`.
+- The drawing is in `hooks/flow.ts`. When `/team-v2` changes, change it there too.
+
+### List
+
+**Edit** opens the tasks file in Visual Studio Code. The pane picks up what you save.
+
+The list shows the file where the agent keeps its task list. The file has no required
 format. Two kinds of file are understood:
 
 - A checklist: Markdown checkboxes (`- [ ]` and `- [x]`) under any headings.
