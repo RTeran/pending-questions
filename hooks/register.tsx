@@ -1105,7 +1105,6 @@ async function editTasks($: Engine) {
   $.ui.toast('Could not open VS Code. Is it installed?')
 }
 
-const FLOW_REPOS_MAX = 50
 const TASK_MAX_BYTES = 1024 * 1024
 
 type CachedTask = { stamp: string; task: FlowTask | undefined }
@@ -1141,21 +1140,13 @@ async function readFlowTask($: Engine, dir: string): Promise<CachedTask> {
 }
 
 async function scanFlow($: Engine) {
-  const dirs = await $.fs.list(tasksRoot)
-  const repos = dirs
-    .filter(entry => entry.kind === 'dir' && !entry.name.startsWith('.') && entry.name !== 'node_modules')
-    .slice(0, FLOW_REPOS_MAX)
-    .map(entry => `${tasksRoot}/${entry.name}`)
+  const root = `${tasksRoot}/.agents/tasks`
+  const folders = (await $.fs.exists(root)) ? (await $.fs.list(root)).filter(entry => entry.kind === 'dir') : []
+  const files = await Promise.all(
+    folders.map(async ({ name }) => ((await $.fs.exists(`${root}/${name}/task.json`)) ? `${root}/${name}` : undefined)),
+  )
   const found = new Map<string, CachedTask>()
-  for (const repo of [tasksRoot, ...repos]) {
-    const root = `${repo}/.agents/tasks`
-    if (!(await $.fs.exists(root))) continue
-    const folders = (await $.fs.list(root)).filter(entry => entry.kind === 'dir')
-    const files = await Promise.all(
-      folders.map(async ({ name }) => ((await $.fs.exists(`${root}/${name}/task.json`)) ? `${root}/${name}` : undefined)),
-    )
-    for (const dir of files) if (dir) found.set(`${dir}/task.json`, await readFlowTask($, dir))
-  }
+  for (const dir of files) if (dir) found.set(`${dir}/task.json`, await readFlowTask($, dir))
   flowCache = found
   const list = [...found.values()].flatMap(({ task }) => (task ? [task] : []))
   const known = (await read($, flow)).tasks
@@ -1751,7 +1742,7 @@ export const register: Register = (on, options) => {
       const done = flowTasks.filter(task => task.node === 'done').length
       const summary =
         flowTasks.length === 0
-          ? 'No /team-v2 tasks found in this folder or its repos.'
+          ? 'No /team-v2 tasks found in this folder.'
           : `${flowTasks.length - done} open, ${done} done. Press a task to see its title.`
       const toggle = (key: string) => update($, flow, f => ({ ...f, openKey: f.openKey === key ? '' : key }))
       const drawSegment = ({ text, style, press }: FlowSegment, id: string) => {

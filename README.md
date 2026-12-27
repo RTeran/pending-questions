@@ -59,9 +59,10 @@ The Tasks section has two tabs of its own: **List**, open by default, and **Flow
   is in. Yellow boxes are the ones that wait for you. Done tasks show as a count.
 - Press a task to see its title and, when the task has one, a link to ClickUp. Press it again, or
   `×`, to close it.
-- The tasks come from `.agents/tasks/<id>/task.json` in the project root and in the folders directly
-  under it (the first 50). The title is the first `# ` heading of the `spec.md` beside it, and the
-  link is the `clickup` field of `task.json`. Tasks that are only in the tasks file do not show here.
+- The tasks come from `.agents/tasks/<id>/task.json` in the project root. Those of the folders under
+  it show only in a session opened in that folder. The title is the first `# ` heading of the
+  `spec.md` beside it, and the link is the `clickup` field of `task.json`. Tasks that are only in the
+  tasks file do not show here.
 - The files are read when you open the tab and every 5 seconds while it is shown.
 - The drawing needs 68 columns. In a narrower pane the steps stack in one column and the arrows
   become notes such as `fails: back to 4`.
