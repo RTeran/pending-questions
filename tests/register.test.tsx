@@ -94,7 +94,12 @@ const engine = (
     return { value: '/repo' }
   })
   mock.env(on, { HOME: '/home/me' })
-  on('fs.exists', (_, e) => ({ value: files.has(e.path) }))
+  const namesUnder = (dir: string) => [...new Set([...files.keys()].filter(path => path.startsWith(`${dir}/`)).map(path => path.slice(dir.length + 1)))]
+  on('fs.exists', (_, e) => ({ value: files.has(e.path) || namesUnder(e.path).length > 0 }))
+  on('fs.list', (_, e) => {
+    const kinds = new Map(namesUnder(e.path ?? '/repo').map(path => [path.split('/')[0]!, path.includes('/') ? ('dir' as const) : ('file' as const)]))
+    return { value: [...kinds].map(([name, kind]) => ({ name, kind, size: 0, mtimeMs: 0, isLink: false })) }
+  })
   on('fs.stat', (_, e) => {
     const file = files.get(e.path)
     if (!file) throw new Error(`ENOENT: ${e.path}`)
@@ -126,7 +131,14 @@ const engine = (
   const tools: string[] = []
   const descriptions: string[] = []
   const commands: string[] = []
+  const editorRuns: (readonly string[])[] = []
+  const failingEditors = new Set<string>()
   on('process.run', async (_, e) => {
+    if (e.argv[0] === '/usr/bin/open' || e.argv[0] === 'code') {
+      editorRuns.push(e.argv)
+      const isFailing = failingEditors.has(e.argv[0])
+      return { value: { exitCode: isFailing ? 1 : 0, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    }
     const isAlert = e.argv[0] === ALERT[0]
     if (isAlert) {
       alerts.push(e.argv)
@@ -269,6 +281,8 @@ const engine = (
     control,
     scrolls,
     descriptions,
+    editorRuns,
+    failingEditors,
   }
 }
 
@@ -2515,6 +2529,180 @@ describe('pinned tabs after a scroll', () => {
     await ui.redraw(sized(20, 15).props)
     await ui.press({ key: 'a-14' })
     expect(topRequests(logs)).toBe(1)
+    await ui.unmount()
+  })
+})
+
+describe('Tasks tabs', () => {
+  const START = { cwd: '/repo', surface: 'terminal', isInteractive: true } as const
+  const LONG = `# Tasks\n${Array.from({ length: 60 }, (_, n) => `- [ ] task ${n}`).join('\n')}\n`
+  const taskFile = (id: string, phase: string, extra: Record<string, unknown> = {}) => JSON.stringify({ schema: 1, id, phase, ...extra })
+  const FILES = {
+    '/repo/TASKS.md': LONG,
+    '/repo/.agents/tasks/login/task.json': taskFile('login', 'impl', { clickup: 'https://app.clickup.com/t/1' }),
+    '/repo/.agents/tasks/login/spec.md': 'INTAKE: LISTA\n# login: Fix the login\n',
+    '/repo/app/.agents/tasks/photos/task.json': taskFile('photos', 'review'),
+    '/repo/app/.agents/tasks/old/task.json': taskFile('old', 'done'),
+    '/repo/app/.agents/tasks/broken/task.json': '{',
+  }
+  const LOGIN = 'flow-/repo/.agents/tasks/login/task.json'
+  const wide = (bodyRows: number, offset = 0, bodyColumns = 72) => ({ ...PANE, props: { ...PANE.props, bodyColumns, scroll: { offset, bodyRows } } })
+  const settle = async () => {
+    for (let n = 0; n < 200; n++) await Promise.resolve()
+  }
+  const has = async (ui: { find: (q: { type: string; text: RegExp }) => Promise<unknown> }, text: RegExp) => (await ui.find({ type: 'Text', text })) !== undefined
+  const start = async ($: never, on: On, files: Record<string, string> = FILES) => {
+    const mocks = engine(on, {}, 'main\n', false, 'ok', files)
+    await ($ as { session: { start: (e: typeof START) => Promise<unknown> } }).session.start(START)
+    return mocks
+  }
+
+  test('Tasks opens on the list, and List comes first', async ($, on) => {
+    await start($ as never, on)
+    const ui = await $.ui.mount(wide(40))
+    await ui.press({ key: 'nav-tasks' })
+    const tabs = (await ui.findAll({ type: 'Button' })).filter(b => b.key?.startsWith('subnav-'))
+    expect(tabs.map(b => b.text)).toEqual(['▸ List', 'Flow'])
+    expect(await ui.find({ type: 'Markdown' })).toBeDefined()
+    await ui.press({ key: 'nav-questions' })
+    expect(await ui.find({ type: 'Button', key: 'subnav-flow' })).toBeUndefined()
+    await ui.unmount()
+  })
+
+  test('Flow shows the tasks of the folder and of the repos in it', async ($, on) => {
+    await start($ as never, on)
+    const ui = await $.ui.mount(wide(40))
+    await ui.press({ key: 'nav-tasks' })
+    await ui.press({ key: 'subnav-flow' })
+    await settle()
+    expect(await has(ui, /^2 open, 1 done/)).toBe(true)
+    expect(await has(ui, /● login/)).toBe(true)
+    expect(await has(ui, /● photos/)).toBe(true)
+    await ui.unmount()
+  })
+
+  test('a task opens its card with the title and the link, and closes it', async ($, on) => {
+    await start($ as never, on)
+    const ui = await $.ui.mount(wide(40))
+    await ui.press({ key: 'nav-tasks' })
+    await ui.press({ key: 'subnav-flow' })
+    await settle()
+    expect(await has(ui, /Fix the login/)).toBe(false)
+    await ui.press({ key: LOGIN })
+    expect(await has(ui, /Fix the login/)).toBe(true)
+    expect((await ui.find({ type: 'Link' }))?.props).toMatchObject({ href: 'https://app.clickup.com/t/1' })
+    await ui.press({ key: 'flow-close' })
+    expect(await has(ui, /Fix the login/)).toBe(false)
+    await ui.press({ key: LOGIN })
+    await ui.press({ key: LOGIN })
+    expect(await has(ui, /Fix the login/)).toBe(false)
+    await ui.unmount()
+  })
+
+  test('both tabs scroll to their last row with the tabs pinned at the top', async ($, on) => {
+    await start($ as never, on)
+    for (const tab of ['subnav-list', 'subnav-flow']) {
+      const ui = await $.ui.mount(wide(20))
+      await ui.press({ key: 'nav-tasks' })
+      await ui.press({ key: tab })
+      await settle()
+      expect(await thumbRows(ui)).toContain(0)
+      await $.ui.scroll(scrolled(50, 20, 70))
+      await ui.redraw(wide(20, 50).props)
+      expect((await ui.find({ type: 'Box', key: 'header' }))?.props).toMatchObject({ position: 'absolute', top: 50 })
+      expect(await ui.find({ type: 'Box', key: 'subnav' })).toBeDefined()
+      expect((await ui.find({ type: 'Box', key: 'header-room' }))?.props).toMatchObject({ height: 4 })
+      expect(await thumbRows(ui)).toContain(19)
+      await ui.unmount()
+    }
+  })
+
+  test('changing tab asks to start at the top, and opening a card does not move the pane', async ($, on) => {
+    const { logs } = await start($ as never, on)
+    const asked = () => logs.filter(line => /top of the new view/.test(line)).length
+    const ui = await $.ui.mount(wide(20))
+    await ui.press({ key: 'nav-tasks' })
+    await ui.redraw(wide(20, 30).props)
+    await ui.press({ key: 'subnav-flow' })
+    await settle()
+    expect(asked()).toBe(1)
+    await ui.redraw(wide(20, 12).props)
+    await ui.press({ key: LOGIN })
+    expect(asked()).toBe(1)
+    await ui.press({ key: 'subnav-list' })
+    expect(asked()).toBe(2)
+    await ui.unmount()
+  })
+
+  test('Flow follows the phase, and a change in the list does not leave it', async ($, on) => {
+    const { clock, fs } = await start($ as never, on)
+    const ui = await $.ui.mount(wide(40))
+    await ui.press({ key: 'nav-tasks' })
+    await ui.press({ key: 'subnav-flow' })
+    await settle()
+    fs.write('/repo/.agents/tasks/login/task.json', taskFile('login', 'done'))
+    fs.write('/repo/TASKS.md', LONG.replace('- [ ] task 0', '- [x] task 0'))
+    for (let n = 0; n < 3; n++) {
+      await clock.advance(5_000)
+      await settle()
+    }
+    expect(await has(ui, /^1 open, 2 done/)).toBe(true)
+    await ui.unmount()
+  })
+
+  test('task files are read only while Flow is shown, and again only when they change', async ($, on) => {
+    const { clock, fs } = await start($ as never, on)
+    const reads = () => fs.reads.filter(path => path.includes('/.agents/')).length
+    const ui = await $.ui.mount(wide(40))
+    await ui.press({ key: 'nav-tasks' })
+    await clock.advance(5_000)
+    await settle()
+    expect(reads()).toBe(0)
+    await ui.press({ key: 'subnav-flow' })
+    await settle()
+    const first = reads()
+    expect(first > 0).toBe(true)
+    await clock.advance(5_000)
+    await settle()
+    expect(reads()).toBe(first)
+    await ui.unmount()
+  })
+
+  test('Flow without tasks still draws the flow', async ($, on) => {
+    await start($ as never, on, { '/repo/TASKS.md': TASKS })
+    const ui = await $.ui.mount(wide(40))
+    await ui.press({ key: 'nav-tasks' })
+    await ui.press({ key: 'subnav-flow' })
+    await settle()
+    expect(await has(ui, /^No \/team-v2 tasks found/)).toBe(true)
+    expect(await has(ui, /1\. Analysis/)).toBe(true)
+    await ui.unmount()
+  })
+
+  test('Edit opens the tasks file in VS Code', async ($, on) => {
+    const { editorRuns, toasts, failingEditors } = await start($ as never, on)
+    const ui = await $.ui.mount(wide(40))
+    await ui.press({ key: 'nav-tasks' })
+    await ui.press({ key: 'tasks-edit' })
+    await settle()
+    expect(editorRuns).toEqual([['/usr/bin/open', '-a', 'Visual Studio Code', '/repo/TASKS.md']])
+    failingEditors.add('/usr/bin/open')
+    await ui.press({ key: 'tasks-edit' })
+    await settle()
+    expect(editorRuns.at(-1)).toEqual(['code', '/repo/TASKS.md'])
+    expect(toasts).toEqual([])
+    failingEditors.add('code')
+    await ui.press({ key: 'tasks-edit' })
+    await settle()
+    expect(toasts).toEqual(['Could not open VS Code. Is it installed?'])
+    await ui.unmount()
+  })
+
+  test('there is no Edit button without a file', async ($, on) => {
+    await start($ as never, on, {})
+    const ui = await $.ui.mount(wide(40))
+    await ui.press({ key: 'nav-tasks' })
+    expect(await ui.find({ type: 'Button', key: 'tasks-edit' })).toBeUndefined()
     await ui.unmount()
   })
 })

@@ -37,6 +37,16 @@ export type TasksSource = {
   isConfirmed: boolean
 }
 
+export type FlowTask = {
+  key: string
+  id: string
+  title: string
+  node: 'analysis' | 'design' | 'approve' | 'impl' | 'gate' | 'lite' | 'full' | 'blocked' | 'done'
+  url?: string
+}
+
+export type Flow = { tasks: FlowTask[]; openKey: string }
+
 export type Section = 'questions' | 'actions' | 'tasks'
 
 export type Unseen = Record<Section, boolean>
@@ -49,6 +59,7 @@ export type View =
   | { kind: 'actions' }
   | { kind: 'action'; n: number }
   | { kind: 'tasks' }
+  | { kind: 'tasks-flow' }
   | { kind: 'tasks-setup' }
 
 export type ScrollCache = { key: string; contentRows: number }
@@ -59,6 +70,7 @@ declare module 'claude-code' {
       questions: Shaped<Question[]>
       actions: Shaped<Action[]>
       tasks: Shaped<TasksSource>
+      flow: Shaped<Flow>
       chain: Shaped<ChainState>
       unseen: Shaped<Unseen>
       view: Shaped<View>

@@ -1,8 +1,10 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface as Engine, PromptSubmitInput, Register, RenderNode } from 'claude-code'
 
+import { flowRowsOf, parseTask, titleOf } from './flow'
+import type { FlowSegment, FlowStyle } from './flow'
 import type { ScrollbarProps } from './scrollbar'
-import type { Action, ChainState, Option, Outcome, Question, ScrollCache, Section, TasksSource, Unseen, View } from '../types'
+import type { Action, ChainState, Flow, FlowTask, Option, Outcome, Question, ScrollCache, Section, TasksSource, Unseen, View } from '../types'
 
 const PANE = 'pending-questions'
 const TITLE = 'Agent inbox'
@@ -32,6 +34,7 @@ const NO_TASKS: TasksSource = {
   isConfirmed: false,
 }
 const tasks = atom({ plugin: 'pending-questions', key: 'tasks' } as const, NO_TASKS, { shape: 'tasks-1' })
+const flow = atom({ plugin: 'pending-questions', key: 'flow' } as const, { tasks: [], openKey: '' } as Flow, { shape: 'flow-1' })
 const unseen = atom(
   { plugin: 'pending-questions', key: 'unseen' } as const,
   { questions: false, actions: false, tasks: false } as Unseen,
@@ -52,6 +55,7 @@ let dragRatio: number | undefined
 let shownOffset = 0
 
 const SCROLLBAR = 'scrollbar-drag'
+const EDIT_COLUMNS = '[ Edit ]'.length + 2
 
 const pad = (n: number) => String(n).padStart(2, '0')
 
@@ -606,7 +610,7 @@ const VIEW_OF: Record<Section, View> = { questions: { kind: 'list' }, actions: {
 export const sectionOf = (shown: View): Section =>
   shown.kind === 'actions' || shown.kind === 'action'
     ? 'actions'
-    : shown.kind === 'tasks' || shown.kind === 'tasks-setup'
+    : shown.kind === 'tasks' || shown.kind === 'tasks-flow' || shown.kind === 'tasks-setup'
       ? 'tasks'
       : 'questions'
 
@@ -646,7 +650,7 @@ async function openSection($: Engine, section: Section) {
 // own does the pane move to the first section that still has something.
 async function settleView($: Engine, changed?: Section) {
   const shownView = await read($, view)
-  if (shownView.kind === 'question' || shownView.kind === 'action') return
+  if (shownView.kind === 'question' || shownView.kind === 'action' || shownView.kind === 'tasks-flow') return
   const preferred = sectionOf(shownView)
   if (changed && changed !== preferred) return
   const shown =
@@ -688,7 +692,7 @@ async function notifyChange($: Engine, sound: Sound, section: Section, text?: st
     const shown = await read($, view)
     isInDetail = (shown.kind === 'question' || shown.kind === 'action') && (await isPaneShown($))
     if (isInDetail) await update($, unseen, marks => ({ ...marks, [section]: true }))
-    else await openSection($, section)
+    else if (section !== 'tasks' || shown.kind !== 'tasks-flow') await openSection($, section)
   } catch (error) {
     logDebug($, `the pane state for the ${section} change could not be written: ${String(error)}`)
   }
@@ -1078,6 +1082,116 @@ async function refreshOnWrite($: Engine, sound: Sound, filePath: unknown) {
   }
 }
 
+const OPEN_IN_VSCODE: readonly (readonly string[])[] = [['/usr/bin/open', '-a', 'Visual Studio Code'], ['code']]
+
+async function editTasks($: Engine) {
+  const { path } = await read($, tasks)
+  for (const command of OPEN_IN_VSCODE) {
+    try {
+      const { exitCode, stderr } = await $.process.run([...command, path], { timeoutMs: 10_000 })
+      if (exitCode === 0) return
+      logDebug($, `${command[0]} did not open ${path}: exit code ${exitCode}: ${stderr.trim()}`)
+    } catch (error) {
+      logDebug($, `${command[0]} did not open ${path}: ${String(error)}`)
+    }
+  }
+  $.ui.toast('Could not open VS Code. Is it installed?')
+}
+
+const FLOW_REPOS_MAX = 50
+const TASK_MAX_BYTES = 1024 * 1024
+
+type CachedTask = { stamp: string; task: FlowTask | undefined }
+
+let flowCache = new Map<string, CachedTask>()
+let flowScan: Promise<void> | undefined
+
+const stampOfFile = async ($: Engine, path: string) => {
+  const { kind, size, mtimeMs } = await $.fs.stat(path)
+  if (kind !== 'file' || size > TASK_MAX_BYTES) throw new Error(`${path} is not a file of at most 1 MiB`)
+  return `${size}:${mtimeMs}`
+}
+
+async function readFlowTask($: Engine, dir: string): Promise<CachedTask> {
+  const file = `${dir}/task.json`
+  const cached = flowCache.get(file)
+  let task: FlowTask | undefined
+  try {
+    const stamp = await stampOfFile($, file)
+    if (cached?.stamp.split('|')[0] === stamp && cached.task?.node === 'done') return cached
+    const specStamp = await stampOfFile($, `${dir}/spec.md`).catch(() => '')
+    const key = `${stamp}|${specStamp}`
+    if (cached?.stamp === key) return cached
+    task = parseTask(String(await $.fs.read(file)), file)
+    if (task && task.node !== 'done' && specStamp !== '') {
+      task = { ...task, title: titleOf(String(await $.fs.read(`${dir}/spec.md`)), task.id) }
+    }
+    return { stamp: key, task }
+  } catch (error) {
+    logDebug($, `the task in ${dir} could not be read: ${String(error)}`)
+    return cached ?? { stamp: '', task }
+  }
+}
+
+async function scanFlow($: Engine) {
+  const dirs = await $.fs.list(tasksRoot)
+  const repos = dirs
+    .filter(entry => entry.kind === 'dir' && !entry.name.startsWith('.') && entry.name !== 'node_modules')
+    .slice(0, FLOW_REPOS_MAX)
+    .map(entry => `${tasksRoot}/${entry.name}`)
+  const found = new Map<string, CachedTask>()
+  for (const repo of [tasksRoot, ...repos]) {
+    const root = `${repo}/.agents/tasks`
+    if (!(await $.fs.exists(root))) continue
+    const folders = (await $.fs.list(root)).filter(entry => entry.kind === 'dir')
+    const files = await Promise.all(
+      folders.map(async ({ name }) => ((await $.fs.exists(`${root}/${name}/task.json`)) ? `${root}/${name}` : undefined)),
+    )
+    for (const dir of files) if (dir) found.set(`${dir}/task.json`, await readFlowTask($, dir))
+  }
+  flowCache = found
+  const list = [...found.values()].flatMap(({ task }) => (task ? [task] : []))
+  const known = (await read($, flow)).tasks
+  if (JSON.stringify(known) === JSON.stringify(list)) return
+  await update($, flow, current => ({
+    tasks: list,
+    openKey: list.some(task => task.key === current.openKey && task.node !== 'done') ? current.openKey : '',
+  }))
+}
+
+function refreshFlow($: Engine) {
+  flowScan ??= scanFlow($)
+    .catch(error => logDebug($, `the /team-v2 tasks could not be read: ${String(error)}`))
+    .finally(() => {
+      flowScan = undefined
+    })
+  return flowScan
+}
+
+async function pollFlow($: Engine) {
+  if ((await read($, view)).kind === 'tasks-flow' && (await isPaneShown($))) await refreshFlow($)
+}
+
+async function openFlow($: Engine) {
+  await update($, unseen, marks => ({ ...marks, tasks: false }))
+  await setView($, () => ({ kind: 'tasks-flow' }))
+  await refreshFlow($)
+}
+
+const FLOW_STYLES: Record<FlowStyle, { bold?: true; dimColor?: true; color?: string; backgroundColor?: string; inverse?: true }> = {
+  plain: {},
+  bold: { bold: true },
+  dim: { dimColor: true },
+  you: { color: '#111111', backgroundColor: '#ffe600' },
+  youBold: { bold: true, color: '#111111', backgroundColor: '#ffe600' },
+  chip: { bold: true, color: 'suggestion' },
+  chipOpen: { bold: true, color: 'suggestion', inverse: true },
+  youChip: { bold: true, color: '#111111', backgroundColor: '#ffe600' },
+  card: { color: 'suggestion' },
+  cardBold: { bold: true },
+  link: { color: 'suggestion' },
+}
+
 async function reopenTasksSetup($: Engine) {
   try {
     await update($, tasks, t => ({ ...t, isDismissed: false, isConfirmed: false, draft: t.path }))
@@ -1270,7 +1384,10 @@ export const register: Register = (on, options) => {
       logDebug($, `the tasks file could not be set up: ${String(error)}`)
     }
     polling?.cancel()
-    polling = $.clock.every(TASKS_POLL_MS, () => void observe($, sound, true))
+    polling = $.clock.every(TASKS_POLL_MS, () => {
+      void observe($, sound, true)
+      void pollFlow($).catch(error => logDebug($, `the flow check failed: ${String(error)}`))
+    })
 
     await update($, now, () => new Date().toISOString())
     $.clock.every(60_000, () => void update($, now, () => new Date().toISOString()))
@@ -1457,7 +1574,7 @@ export const register: Register = (on, options) => {
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const elements = $.ui.resolve(e)
-    const { Box, Text, Button, Input, Markdown } = elements
+    const { Box, Text, Button, Input, Link, Markdown } = elements
     const Client = e.surface === 'terminal' && 'Client' in elements ? elements.Client : undefined
     const list = await read($, questions)
     const todo = await read($, actions)
@@ -1548,7 +1665,7 @@ export const register: Register = (on, options) => {
         text: `${entry.section === section ? '▸ ' : ''}${entry.label}${marks[entry.section] ? ' (new)' : ''}`,
       }))
 
-    const nav = (
+    const mainNav = (
       <Box key="nav" flexDirection="row" flexWrap="wrap" columnGap={2}>
         {entries.map(entry => (
           <Button key={`nav-${entry.section}`} plain onPress={() => void openSection($, entry.section)}>
@@ -1559,10 +1676,33 @@ export const register: Register = (on, options) => {
         ))}
       </Box>
     )
-    const navRows = navRowsOf(
-      entries.map(entry => entry.text),
-      columns,
-    )
+    const isFlow = current.kind === 'tasks-flow'
+    const subTabs = [
+      { key: 'list', label: 'List', isOpen: !isFlow, open: () => openSection($, 'tasks') },
+      { key: 'flow', label: 'Flow', isOpen: isFlow, open: () => openFlow($) },
+    ]
+    const nav =
+      section === 'tasks' ? (
+        <Box flexDirection="column" gap={1}>
+          {mainNav}
+          <Box key="subnav" flexDirection="row" columnGap={3}>
+            {subTabs.map(tab => (
+              <Button key={`subnav-${tab.key}`} plain onPress={() => void tab.open()}>
+                <Text bold={tab.isOpen} color={tab.isOpen ? 'suggestion' : undefined}>
+                  {`${tab.isOpen ? '▸ ' : ''}${tab.label}`}
+                </Text>
+              </Button>
+            ))}
+          </Box>
+        </Box>
+      ) : (
+        mainNav
+      )
+    const navRows =
+      navRowsOf(
+        entries.map(entry => entry.text),
+        columns,
+      ) + (section === 'tasks' ? 2 : 0)
     const page = (key: string, estimate: number, content: RenderNode) =>
       withScrollbar(
         `${key}:nav:${entries.map(entry => entry.text).join('|')}`,
@@ -1570,6 +1710,46 @@ export const register: Register = (on, options) => {
         content,
         { rows: navRows, node: nav },
       )
+
+    if (isFlow) {
+      const { tasks: flowTasks, openKey } = await read($, flow)
+      const rows = flowRowsOf(flowTasks, columns, openKey, widthOf)
+      const done = flowTasks.filter(task => task.node === 'done').length
+      const summary =
+        flowTasks.length === 0
+          ? 'No /team-v2 tasks found in this folder or its repos.'
+          : `${flowTasks.length - done} open, ${done} done. Press a task to see its title.`
+      const toggle = (key: string) => update($, flow, f => ({ ...f, openKey: f.openKey === key ? '' : key }))
+      const drawSegment = ({ text, style, press }: FlowSegment, id: string) => {
+        const label = (
+          <Text key={id} {...FLOW_STYLES[style]}>
+            {text}
+          </Text>
+        )
+        if (press?.kind === 'link') return <Text key={id} {...FLOW_STYLES[style]}><Link href={press.url}>{text}</Link></Text>
+        if (press === undefined) return label
+        const key = press.kind === 'task' ? press.key : ''
+        return (
+          <Button key={press.kind === 'task' ? `flow-${press.key}` : 'flow-close'} plain onPress={() => void toggle(key)}>
+            {label}
+          </Button>
+        )
+      }
+      return page(
+        `tasks-flow:${rows.length}:${summary}`,
+        stackRows([rowsOf(summary, columns), rows.length]),
+        <Box flexDirection="column" gap={1}>
+          <Text dimColor>{summary}</Text>
+          <Box flexDirection="column">
+            {rows.map((row, y) => (
+              <Box key={`flow-row-${y}`} flexDirection="row" height={1} flexShrink={0}>
+                {row.length === 0 ? <Text> </Text> : row.map((segment, x) => drawSegment(segment, `flow-${y}-${x}`))}
+              </Box>
+            ))}
+          </Box>
+        </Box>,
+      )
+    }
 
     if (section === 'tasks' && source.exists) {
       const notice = source.isTooLarge
@@ -1579,9 +1759,18 @@ export const register: Register = (on, options) => {
           : undefined
       return page(
         `tasks:${source.hash}:${source.isTooLarge ? 'large' : ''}`,
-        stackRows([rowsOf(source.path, columns), rowsOf(notice ?? source.text, columns)]),
+        stackRows([rowsOf(source.path, Math.max(1, columns - EDIT_COLUMNS)), rowsOf(notice ?? source.text, columns)]),
         <Box flexDirection="column" gap={1}>
-          <Text dimColor>{source.path}</Text>
+          <Box flexDirection="row" justifyContent="space-between" columnGap={2}>
+            <Box flexShrink={1}>
+              <Text dimColor>{source.path}</Text>
+            </Box>
+            <Box flexShrink={0}>
+              <Button key="tasks-edit" onPress={() => void editTasks($)}>
+                Edit
+              </Button>
+            </Box>
+          </Box>
           {notice === undefined ? <Markdown text={source.text} /> : <Text dimColor>{notice}</Text>}
         </Box>,
       )
