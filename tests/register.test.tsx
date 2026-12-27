@@ -2590,15 +2590,15 @@ describe('Tasks tabs', () => {
     await ui.unmount()
   })
 
-  test('Flow shows the tasks of the folder and of the repos in it', async ($, on) => {
+  test('Flow shows only the tasks of its own folder, not those of the folders in it', async ($, on) => {
     await start($ as never, on)
     const ui = await $.ui.mount(wide(40))
     await ui.press({ key: 'nav-tasks' })
     await ui.press({ key: 'subnav-flow' })
     await settle()
-    expect(await has(ui, /^2 open, 1 done/)).toBe(true)
+    expect(await has(ui, /^1 open, 0 done/)).toBe(true)
     expect(await has(ui, /● login/)).toBe(true)
-    expect(await has(ui, /● photos/)).toBe(true)
+    expect(await has(ui, /● photos/)).toBe(false)
     await ui.unmount()
   })
 
@@ -2668,7 +2668,7 @@ describe('Tasks tabs', () => {
       await clock.advance(5_000)
       await settle()
     }
-    expect(await has(ui, /^1 open, 2 done/)).toBe(true)
+    expect(await has(ui, /^0 open, 1 done/)).toBe(true)
     await ui.unmount()
   })
 
