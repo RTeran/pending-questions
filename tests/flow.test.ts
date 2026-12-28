@@ -11,7 +11,7 @@ const draw = (tasks: readonly FlowTask[], columns = 68, openKey = '') => flowRow
 const textOf = (rows: ReturnType<typeof draw>) => rows.map(row => row.map(segment => segment.text).join(''))
 const rowWith = (lines: readonly string[], text: string) => lines.findIndex(line => line.includes(text))
 
-const EVERY_NODE = ['analysis', 'design', 'approve', 'impl', 'gate', 'lite', 'full', 'blocked'] as const
+const EVERY_NODE = ['analysis', 'ask', 'design', 'approve', 'impl', 'gate', 'lite', 'full', 'blocked'] as const
 const BUSY = EVERY_NODE.flatMap(node => [1, 2, 3].map(n => task(`${node}-task-${n}`, node)))
 
 describe('reading a task', () => {
@@ -22,6 +22,12 @@ describe('reading a task', () => {
     expect(nodeOf({ phase: 'blocked' })).toBe('blocked')
     expect(nodeOf({ phase: 'dropped' })).toBeUndefined()
     expect(nodeOf({ phase: 'later' })).toBeUndefined()
+  })
+
+  test('a task blocked in the analysis waits at the questions, and any other at Blocked', () => {
+    expect(nodeOf({ phase: 'blocked', blocked: { from: 'analysis' } })).toBe('ask')
+    expect(nodeOf({ phase: 'blocked', blocked: { from: 'review' } })).toBe('blocked')
+    expect(nodeOf({ phase: 'blocked', blocked: null })).toBe('blocked')
   })
 
   test('a design waits for the human only while its last version is not approved', () => {
@@ -63,6 +69,10 @@ describe('drawing the flow', () => {
     }
   })
 
+  test('no label is cut at the usual widths', () => {
+    for (const columns of [44, 68]) expect(textOf(draw([], columns)).join('\n')).not.toContain('…')
+  })
+
   test('every open task is pressable once, at both widths', () => {
     for (const columns of [60, 68]) {
       const keys = draw(BUSY, columns).flat().flatMap(({ press }) => (press?.kind === 'task' ? [press.key] : []))
@@ -73,7 +83,7 @@ describe('drawing the flow', () => {
   test('every step of the flow is drawn at both widths', () => {
     for (const columns of [60, 68]) {
       const text = textOf(draw([], columns)).join('\n')
-      for (const step of ['/team-v2', '1. Analysis', '2. Lite or full?', '3. Design', 'You approve', '4. Impl', '5. Quality gate', '6. Review', 'Lite, up to 2', 'Full, up to 3', 'Blocked', '7. Done', 'Publish the PR?']) {
+      for (const step of ['/team-v2', '1. Analysis', 'You answer once', '2. Lite or full?', '3. Design', 'You approve', '4. Impl', '5. Quality gate', '6. Review', 'from round 2', 'Lite, up to 2', 'Full, up to 3', 'Blocked', '7. Done', 'Publish the PR?', 'review the decisions first']) {
         expect(text).toContain(step)
       }
     }
@@ -85,6 +95,13 @@ describe('drawing the flow', () => {
     expect(rowWith(lines, 'a-task') < rowWith(lines, '6. Review')).toBe(true)
     expect(rowWith(lines, 'b-task')).toBe(-1)
     expect(lines.join('\n')).toContain('1 task ')
+  })
+
+  test('a long list of waiting tasks never reaches the approval box', () => {
+    const waiting = Array.from({ length: 12 }, (_, n) => task(`ask-${n}`, 'ask'))
+    const lines = textOf(draw([...waiting, task('canvas', 'approve')]))
+    expect(rowWith(lines, 'ask-11') < rowWith(lines, 'You approve')).toBe(true)
+    for (const { id } of waiting) expect(rowWith(lines, id) > 0).toBe(true)
   })
 
   test('the card shows the title, and a link only when there is one', () => {

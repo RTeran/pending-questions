@@ -36,10 +36,11 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
 const nodeOf = (task: Record<string, unknown>): FlowNode | undefined => {
   const design = isRecord(task.design) ? task.design : undefined
   switch (task.phase) {
+    case 'blocked':
+      return isRecord(task.blocked) && task.blocked.from === 'analysis' ? 'ask' : 'blocked'
     case 'analysis':
     case 'impl':
     case 'gate':
-    case 'blocked':
     case 'done':
       return task.phase
     case 'design':
@@ -222,12 +223,13 @@ const plain = (text: string): Line => ({ text })
 
 const START = [bold('You type /team-v2 + tasks'), plain('or a ClickUp link')]
 const ANALYSIS = [bold('1. Analysis'), dim('writes spec.md')]
+const ASK = [bold('You answer once'), plain('every open question')]
 const SIZE = [bold('2. Lite or full?'), dim('the lead picks, per task')]
 const DESIGN = [bold('3. Design'), dim('only if a screen changes')]
 const APPROVE = [bold('You approve or not'), plain('the design canvas')]
 const IMPL = [bold('4. Implementation'), dim('impl-1 codes, with tests')]
 const GATE = [bold('5. Quality gate'), dim('lint and tests')]
-const BLOCKED = [bold('Blocked'), plain('waits for you')]
+const BLOCKED = [bold('Blocked'), plain('waits for you:'), plain('hard to undo, or cap')]
 const LITE = [bold('Lite, up to 2 rounds'), dim('reviewer'), dim('code-review'), dim('dependent types'), dim('QA, if the change shows')]
 const FULL = [
   bold('Full, up to 3 rounds'),
@@ -237,7 +239,12 @@ const FULL = [
   dim('dependent types'),
   dim('QA, if the change shows'),
 ]
-const PUBLISH = [bold('Publish the PR?'), plain('nothing ships without you')]
+const ROUND = [
+  bold('6. Review and QA round, by size'),
+  dim('from round 2: fewer reviewers, on the fixes'),
+  dim('and only a serious problem opens another'),
+]
+const PUBLISH = [bold('Publish the PR?'), plain('review the decisions first'), plain('nothing ships without you')]
 
 type Groups = (node: FlowNode) => readonly FlowTask[]
 
@@ -255,16 +262,24 @@ const drawWide = (canvas: Canvas, tasksIn: Groups) => {
   }
 
   let y = arrow(canvas.box({ ...spine, y: 0, lines: START, isYou: true }))
-  y = arrow(canvas.box({ ...spine, y, lines: ANALYSIS, chips: tasksIn('analysis') }))
-  const sizeY = y
+  const analysisY = y
+  const analysisEnd = canvas.box({ ...spine, y, lines: ANALYSIS, chips: tasksIn('analysis') })
+  const askEnd = canvas.box({ ...side, y, lines: ASK, chips: tasksIn('ask') })
+  const thereAndBack = (row: number) => {
+    canvas.across(row, 40, 44)
+    canvas.put(45, row, '▶')
+    canvas.across(row + 1, 41, 45)
+    canvas.put(40, row + 1, '◀')
+  }
+  thereAndBack(analysisY + 1)
+  // The approval box sits below in the same column, so a long list of waiting tasks pushes the steps down.
+  const sizeY = arrow(analysisEnd, Math.max(analysisEnd, askEnd - heightOf({ lines: SIZE }) - 1))
+  y = sizeY
   y = arrow(canvas.box({ ...spine, y, lines: SIZE, border: 'heavy' }))
   const designY = y
   const designEnd = canvas.box({ ...spine, y, lines: DESIGN, chips: tasksIn('design'), border: 'dashed' })
   const approveEnd = canvas.box({ ...side, y: designY, lines: APPROVE, chips: tasksIn('approve') })
-  canvas.across(designY + 1, 40, 44)
-  canvas.put(45, designY + 1, '▶')
-  canvas.across(designY + 2, 41, 45)
-  canvas.put(40, designY + 2, '◀')
+  thereAndBack(designY + 1)
 
   const implY = Math.max(designEnd + 1, approveEnd + 1)
   arrow(designEnd, implY - 1)
@@ -309,15 +324,16 @@ const drawWide = (canvas: Canvas, tasksIn: Groups) => {
   canvas.put(3, roundY - 3, 'changes', 'dim')
   canvas.put(3, roundY - 2, 'requested', 'dim')
 
-  const lite = { x: 2, y: roundY + 2, width: 31, lines: LITE, chips: tasksIn('lite') }
-  const full = { x: 35, y: roundY + 2, width: 31, lines: FULL, chips: tasksIn('full') }
+  const laneY = roundY + ROUND.length + 1
+  const lite = { x: 2, y: laneY, width: 31, lines: LITE, chips: tasksIn('lite') }
+  const full = { x: 35, y: laneY, width: 31, lines: FULL, chips: tasksIn('full') }
   const laneHeight = Math.max(heightOf(lite), heightOf(full))
   const roundEnd = canvas.box({
     x: 0,
     y: roundY,
     width: WIDE_COLUMNS,
-    lines: [bold('6. Review and QA round, by size')],
-    minHeight: laneHeight + 3,
+    lines: ROUND,
+    minHeight: laneHeight + ROUND.length + 2,
   })
   for (const lane of [lite, full]) canvas.box({ ...lane, minHeight: laneHeight, chipsAfter: 1, border: 'heavy', align: 'left' })
 
@@ -337,12 +353,13 @@ const drawNarrow = (canvas: Canvas, tasksIn: Groups) => {
   }
   step({ lines: START, isYou: true })
   step({ lines: ANALYSIS, chips: tasksIn('analysis') })
+  step({ lines: ASK, chips: tasksIn('ask'), isYou: true }, ['no questions: skip to 2'])
   step({ lines: SIZE, border: 'heavy' }, ['no design: skip to 4'])
   step({ lines: DESIGN, chips: tasksIn('design'), border: 'dashed' })
   step({ lines: APPROVE, chips: tasksIn('approve'), isYou: true }, ['not approved: back to 3'])
   step({ lines: IMPL, chips: tasksIn('impl') })
   step({ lines: GATE, chips: tasksIn('gate') }, ['fails: back to 4'])
-  canvas.put(0, y++, clip('6. Review and QA round, by size', width), 'bold')
+  for (const { text, style } of ROUND) canvas.put(0, y++, clip(text, width), style)
   y = canvas.box({ x: 0, y, width, lines: LITE, chips: tasksIn('lite'), chipsAfter: 1, border: 'heavy', align: 'left' })
   step({ lines: FULL, chips: tasksIn('full'), chipsAfter: 1, border: 'heavy', align: 'left' }, [
     'changes requested: back to 4',
