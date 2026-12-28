@@ -83,7 +83,7 @@ describe('drawing the flow', () => {
   test('every step of the flow is drawn at both widths', () => {
     for (const columns of [60, 68]) {
       const text = textOf(draw([], columns)).join('\n')
-      for (const step of ['/team-v2', '1. Analysis', 'You answer once', '2. Lite or full?', '3. Design', 'You approve', '4. Impl', '5. Quality gate', '6. Review', 'from round 2', 'Lite, up to 2', 'Full, up to 3', 'Blocked', '7. Done', 'Publish the PR?', 'review the decisions first']) {
+      for (const step of ['/team-v2', '1. Analysis', 'You answer once', '2. Lite or full?', '3. Design', 'You approve', '4. Impl', 'proves tests per criterion', 'random data if delicate', '5. Quality gate', '6. Review', 'from round 2', 'Lite, up to 2', 'Full, up to 3', 'Blocked', '7. Done', 'Publish the PR?', 'review the decisions first']) {
         expect(text).toContain(step)
       }
     }

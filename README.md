@@ -61,6 +61,9 @@ for the path of the tasks file, Tasks opens on that question instead.
 - A task blocked during its analysis sits in **You answer once**: it asks all its questions together
   before any code. A task blocked later sits in **Blocked**, for a choice that is hard to undo or
   because it used up its review rounds.
+- **4. Implementation** says how the first delivery proves its tests: `impl-1` breaks on purpose only
+  the conditions behind an acceptance criterion, and runs extra random data once, only in code that
+  can lose data.
 - Press a task to see its title and, when the task has one, a link to ClickUp. Press it again, or
   `×`, to close it.
 - The tasks come from `.agents/tasks/<id>/task.json` in the project root. Those of the folders under
