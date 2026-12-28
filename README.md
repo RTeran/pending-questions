@@ -161,6 +161,66 @@ format. Two kinds of file are understood:
 The pane's texts are in English. The agent writes questions, actions and their context in the
 language you use.
 
+## On your phone
+
+Two options, both off until you turn them on, let you deal with the inbox away from the computer. The
+mod does all of it: the agent has nothing to remember.
+
+### Session page
+
+With `sessionPage` on, each session keeps one private claude.ai page with its open questions and
+actions.
+
+- The mod makes the page with the first question or action and keeps the same one through a `/clear`
+  or a `/resume`. Its link is under the lists in the pane.
+- You can answer, mark as done or cancel there. What you deal with on one side leaves the other within
+  a few seconds, or up to 20 seconds when nothing has changed for a while.
+- An answer from the page enters the agent's running turn, after the tool it is using.
+- The session must be open for an answer to arrive. If it is closed, the answer waits on the page
+  until you resume it.
+- Only you can read or write the page. The text of an item is stored in your claude.ai account until
+  you deal with it. The empty page stays there; delete it from claude.ai when you no longer want it.
+- It needs the `claude-artifacts` MCP server that Claude Code connects when you are signed in to
+  claude.ai. If the page fails, the pane says so and the items stay there.
+
+### Notices
+
+`notifyCommand` is a program of yours that the mod runs when something new waits for you and you are
+away. The program decides where the notice goes: Telegram, an e-mail, anything.
+
+- You are away when the screen is locked or after 2 minutes without touching the keyboard or the
+  mouse. If you leave with something still pending that you were not told about, the notice goes out
+  then. Where that cannot be read (it uses the macOS `ioreg`), you always count as away.
+- Items that arrive together send one notice: the mod waits until 15 seconds pass without a new one,
+  1 minute at most.
+- A question that stops the agent (`AskUserQuestion`) sends a notice too, without a link, because it
+  is answered in the session.
+- A program that ends with an exit code other than 0 is tried again a minute later, and the pane shows
+  the error.
+
+The program gets one argument, a JSON object:
+
+```json
+{
+  "folder": "shop",
+  "task": "Google login",
+  "questions": 3,
+  "actions": 0,
+  "isWaiting": false,
+  "url": "https://claude.ai/artifact/…"
+}
+```
+
+`task` is the short name the agent gives to what it is working on, and `isWaiting` says that the agent
+is stopped until you answer. `task` and `url` can be empty.
+
+To set the options from a shell, then restart the session:
+
+```
+echo '{"sessionPage":"true","notifyCommand":"~/bin/my-notice.sh"}' |
+  claude plugin configure pending-questions@rteran-pending-questions --values-stdin
+```
+
 ## Numbering, /clear and /resume
 
 - Open questions and actions belong to a conversation and are saved, so they survive a reload of
