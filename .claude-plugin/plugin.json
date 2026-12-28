@@ -1,6 +1,6 @@
 {
   "name": "pending-questions",
-  "version": "0.9.3",
+  "version": "0.10.0",
   "description": "An agent inbox side pane: the questions the agent asks you, its task list and the actions only you can do, kept until you deal with them.",
   "types": "./types/index.d.ts",
   "author": {
@@ -34,6 +34,18 @@
       "type": "string",
       "title": "Tasks file",
       "description": "The file the agent keeps its task list in, relative to the project root, absolute or starting with ~. Empty means TASKS.md at the project root. A path picked in the pane for a project wins over this.",
+      "default": ""
+    },
+    "sessionPage": {
+      "type": "boolean",
+      "title": "Session page",
+      "description": "Keep a private claude.ai page for each session with its open questions and actions, to read and answer them from a phone. Their text is stored in your claude.ai account until you deal with them.",
+      "default": false
+    },
+    "notifyCommand": {
+      "type": "string",
+      "title": "Notify command",
+      "description": "A program to run when something new waits for you and you are away from the computer. It gets one JSON argument: folder, task, questions, actions, isWaiting, url. Empty means no notices.",
       "default": ""
     }
   }

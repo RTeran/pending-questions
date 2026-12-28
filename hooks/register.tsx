@@ -3,8 +3,26 @@ import type { EngineInterface as Engine, PromptSubmitInput, Register, RenderNode
 
 import { flowRowsOf, parseTask, titleOf } from './flow'
 import type { FlowSegment, FlowStyle } from './flow'
+import { PAGE_HTML } from './page'
+import { batchesOf, folderOf, isAwayFrom, ITEMS, itemsOf, planOf, PRESENCE_PROBE, rowsOfList, taskNameOf } from './remote'
+import type { Notice, PageOp, Reply } from './remote'
 import type { ScrollbarProps } from './scrollbar'
-import type { Action, ChainState, Flow, FlowTask, Option, Outcome, Question, ScrollCache, Section, TasksSource, Unseen, View } from '../types'
+import type {
+  Action,
+  ChainState,
+  Flow,
+  FlowTask,
+  Option,
+  Outcome,
+  Question,
+  Remote,
+  ScrollCache,
+  Section,
+  SessionPage,
+  TasksSource,
+  Unseen,
+  View,
+} from '../types'
 
 const PANE = 'pending-questions'
 const TITLE = 'Agent inbox'
@@ -17,6 +35,8 @@ const LOCALE = 'en-US'
 const questions = atom({ plugin: 'pending-questions', key: 'questions' } as const, [] as Question[], {
   shape: 'questions-1',
 })
+const NO_REMOTE: Remote = { url: '', pageError: '', noticeError: '' }
+const remote = atom({ plugin: 'pending-questions', key: 'remote' } as const, NO_REMOTE, { shape: 'remote-1' })
 const view = atom({ plugin: 'pending-questions', key: 'view' } as const, { kind: 'list' } as View, {
   shape: 'view-2',
 })
@@ -475,9 +495,9 @@ export async function chime(
   }
 }
 
-type OpenInput = { question?: unknown; context?: unknown; options?: unknown; recommended?: unknown }
+type OpenInput = { task?: unknown; question?: unknown; context?: unknown; options?: unknown; recommended?: unknown }
 type CloseInput = { n?: unknown; reason?: unknown }
-type ActionOpenInput = { action?: unknown; context?: unknown; url?: unknown }
+type ActionOpenInput = { task?: unknown; action?: unknown; context?: unknown; url?: unknown }
 
 // A /clear gives the process a new session id without a session.start. The store keys stay
 // on the id the chain started with, so open items and their numbering outlive the /clear.
@@ -525,6 +545,9 @@ async function keysOf($: Engine) {
     seq: `seq:${chainId}`,
     actions: `actions:${chainId}`,
     actionSeq: `aseq:${chainId}`,
+    page: `page:${chainId}`,
+    task: `task:${chainId}`,
+    noticed: `noticed:${chainId}`,
   }
   if (isMoved) await replaceLists($, keys)
   else if (isFresh) await restoreLists($, keys)
@@ -814,7 +837,9 @@ function setActionDraft($: Engine, n: number, draft: string) {
   return update($, actions, all => all.map(a => (a.n === n ? { ...a, draft } : a)))
 }
 
-async function finishAction($: Engine, n: number, outcome: 'done' | 'cancelled', comment = '') {
+// An answer from the page enters the running turn: whoever sends it is away and has no other way to hurry it.
+// It leaves the pane where the human at the terminal had it.
+async function finishAction($: Engine, n: number, outcome: 'done' | 'cancelled', comment = '', isFromPage = false) {
   const isDone = outcome === 'done'
   let isSent = false
   try {
@@ -823,9 +848,13 @@ async function finishAction($: Engine, n: number, outcome: 'done' | 'cancelled',
     await update($, actions, all =>
       all.map(one => (one.n === n ? { ...one, draft: comment, queuedAt: new Date().toISOString(), outcome } : one)),
     )
-    await openSection($, 'actions')
+    if (!isFromPage) await openSection($, 'actions')
     await save($)
-    await $.prompt.submit({ text: isDone ? doneTextOf(n, comment) : cancelTextOf('A', n, comment), asUser: true })
+    await $.prompt.submit({
+      text: isDone ? doneTextOf(n, comment) : cancelTextOf('A', n, comment),
+      asUser: true,
+      ...(isFromPage ? { wait: false } : {}),
+    })
     isSent = true
     await resolveAction($, n, outcome)
   } catch (error) {
@@ -892,7 +921,7 @@ function setDraft($: Engine, n: number, draft: string) {
   return update($, questions, all => all.map(q => (q.n === n ? { ...q, draft } : q)))
 }
 
-async function finishQuestion($: Engine, n: number, outcome: 'answered' | 'cancelled', raw = '') {
+async function finishQuestion($: Engine, n: number, outcome: 'answered' | 'cancelled', raw = '', isFromPage = false) {
   const isAnswer = outcome === 'answered'
   let isSent = false
   try {
@@ -908,9 +937,13 @@ async function finishQuestion($: Engine, n: number, outcome: 'answered' | 'cance
         one.n === n ? { ...one, ...(isAnswer ? { draft: answer } : {}), queuedAt: new Date().toISOString(), outcome } : one,
       ),
     )
-    await openSection($, 'questions')
+    if (!isFromPage) await openSection($, 'questions')
     await save($)
-    await $.prompt.submit({ text: isAnswer ? answerTextOf(q, answer) : cancelTextOf('Q', n), asUser: true })
+    await $.prompt.submit({
+      text: isAnswer ? answerTextOf(q, answer) : cancelTextOf('Q', n),
+      asUser: true,
+      ...(isFromPage ? { wait: false } : {}),
+    })
     isSent = true
     await resolveQuestion($, n, outcome)
   } catch (error) {
@@ -969,6 +1002,258 @@ async function sendThroughChat($: Engine, n: number, raw: string) {
   await $.prompt.fill(typed.trim() === '' ? { text, mode: 'replace' } : { text: `\n\n${text}`, mode: 'append' })
   await openSection($, 'questions')
   $.ui.toast(`The answer to Q${n} is in the prompt: press Enter to send it.`)
+}
+
+const REMOTE_TICK_MS = 5_000
+const CALM_AFTER_MS = 10 * 60_000
+const CALM_SYNC_MS = 20_000
+const MAX_BACKOFF_MS = 60_000
+const PAGE_SERVER = 'claude-artifacts'
+const BURST_QUIET_MS = 15_000
+const BURST_MAX_MS = 60_000
+
+type SyncState = { nextAt: number; changedAt: number; failures: number; hasRows: boolean; sentMeta: string }
+type NoticeState = { key: string; firstAt: number; lastAt: number; nextAt: number }
+
+const NEW_SYNC: SyncState = { nextAt: 0, changedAt: 0, failures: 0, hasRows: true, sentMeta: '' }
+const NEW_NOTICE: NoticeState = { key: '', firstAt: 0, lastAt: 0, nextAt: 0 }
+
+let isPageOn = false
+let notifyCommand = ''
+let remotePolling: { cancel: () => void } | undefined
+let syncChain = ''
+let syncState: SyncState = NEW_SYNC
+let noticeState: NoticeState = NEW_NOTICE
+let isRemoteTicking = false
+let isNoticeTicking = false
+let waitingAsks = 0
+let isWaitNoticed = false
+
+const messageOf = (error: unknown) => (error instanceof Error ? error.message : String(error)).split('\n')[0]!.slice(0, 200)
+
+async function setRemote($: Engine, change: Partial<Remote>) {
+  const known = await read($, remote)
+  const next = { ...known, ...change }
+  if (next.url !== known.url || next.pageError !== known.pageError || next.noticeError !== known.noticeError) {
+    await update($, remote, () => next)
+  }
+}
+
+async function callPages($: Engine, tool: string, args: Record<string, unknown>) {
+  const { content, isError } = await $.mcp.call(PAGE_SERVER, tool, args)
+  const text = content.map(block => ('text' in block ? String(block.text) : '')).join('\n')
+  if (isError) throw new Error(`${tool}: ${text}`)
+  return text
+}
+
+const fieldOf = (text: string, name: string) => new RegExp(`"${name}":"([^"]+)"`).exec(text)?.[1] ?? ''
+
+const isSessionPage = (value: unknown): value is SessionPage =>
+  typeof (value as SessionPage | undefined)?.slug === 'string' && typeof (value as SessionPage).url === 'string'
+
+// The page is saved before it is declared, so a failure in between is resumed and never makes a second page.
+async function ensurePage($: Engine, key: string, title: string): Promise<SessionPage> {
+  const stored = await $.store.get(key)
+  let page = isSessionPage(stored) ? stored : undefined
+  if (!page) {
+    const made = await callPages($, 'publish_version', { title, icon: 'inbox', content: PAGE_HTML })
+    page = { slug: fieldOf(made, 'slug'), version: fieldOf(made, 'version'), url: fieldOf(made, 'url'), isReady: false }
+    if (page.slug === '' || page.url === '') throw new Error('the page was created without an address')
+    await $.store.set(key, page)
+  }
+  if (!page.isReady) {
+    await callPages($, 'declare_capabilities', {
+      slug: page.slug,
+      base_version: page.version,
+      capabilities: { db: { rules: [{ path: '', read: 'owner', write: 'owner' }] } },
+    })
+    page = { ...page, isReady: true }
+    await $.store.set(key, page)
+  }
+  return page
+}
+
+async function writePage($: Engine, slug: string, ops: readonly PageOp[]) {
+  for (const batch of batchesOf(ops)) await callPages($, 'db_write', { slug, ops: batch })
+}
+
+function deliver($: Engine, { kind, n, outcome, text }: Reply) {
+  if (kind === 'question') return finishQuestion($, n, outcome === 'cancelled' ? 'cancelled' : 'answered', text, true)
+  return finishAction($, n, outcome === 'cancelled' ? 'cancelled' : 'done', text, true)
+}
+
+async function writeMeta($: Engine, slug: string, folder: string, task: string) {
+  const text = JSON.stringify({ folder, task })
+  if (text === syncState.sentMeta) return
+  const known = await callPages($, 'db_get', { slug, path: 'meta/session' })
+  const version = Number(/"version":\s*(\d+)/.exec(known)?.[1] ?? 0)
+  await callPages($, 'db_write', {
+    slug,
+    ops: [{ op: 'set', path: 'meta/session', data: { folder, task }, ...(version > 0 ? { ifVersion: version } : {}) }],
+  })
+  syncState = { ...syncState, sentMeta: text }
+}
+
+const taskOf = async ($: Engine, key: string) => {
+  const stored = await $.store.get(key)
+  return typeof stored === 'string' ? stored : ''
+}
+
+async function syncPage($: Engine) {
+  const keys = await keysOf($)
+  if (syncChain !== chainId) {
+    syncChain = chainId
+    syncState = NEW_SYNC
+    const stored = await $.store.get(keys.page)
+    await setRemote($, { url: isSessionPage(stored) ? stored.url : '', pageError: '' })
+  }
+  const at = await $.clock.now()
+  const items = itemsOf(await read($, questions), await read($, actions))
+  if (items.size === 0 && (!syncState.hasRows || !isSessionPage(await $.store.get(keys.page)))) return
+  if (at < syncState.nextAt) return
+  try {
+    const folder = folderOf(tasksRoot)
+    const task = await taskOf($, keys.task)
+    const page = await ensurePage($, keys.page, [folder, task].filter(part => part !== '').join(' · ') || TITLE)
+    await setRemote($, { url: page.url })
+    await writeMeta($, page.slug, folder, task)
+    const rows = rowsOfList(await callPages($, 'db_list', { slug: page.slug, collection: ITEMS, limit: 1000 }))
+    const plan = planOf(rows, itemsOf(await read($, questions), await read($, actions)))
+    // The turn takes an answer after the tool under way, so the page is not kept waiting for it. If it is
+    // refused, the item is pending again with the answer in it, and the next sync puts it back on the page.
+    for (const reply of plan.replies) void deliver($, reply)
+    await writePage($, page.slug, plan.deletes)
+    await writePage($, page.slug, plan.sets)
+    const isChanged = plan.deletes.length + plan.sets.length > 0
+    const changedAt = isChanged || syncState.changedAt === 0 ? at : syncState.changedAt
+    syncState = {
+      ...syncState,
+      changedAt,
+      failures: 0,
+      hasRows: rows.length > plan.deletes.length || plan.sets.length > 0,
+      nextAt: at - changedAt > CALM_AFTER_MS ? at + CALM_SYNC_MS : 0,
+    }
+    await setRemote($, { pageError: '' })
+  } catch (error) {
+    const failures = syncState.failures + 1
+    syncState = { ...syncState, failures, nextAt: at + Math.min(MAX_BACKOFF_MS, REMOTE_TICK_MS * 2 ** failures) }
+    logDebug($, `the session page could not be synced: ${String(error)}`)
+    // One refusal is usually a row that changed between the read and the write; the next sync settles it.
+    if (failures > 1) await setRemote($, { pageError: messageOf(error) })
+  }
+}
+
+type Noticed = { questions: number; actions: number }
+
+const isNoticed = (value: unknown): value is Noticed =>
+  typeof (value as Noticed | undefined)?.questions === 'number' && typeof (value as Noticed).actions === 'number'
+
+const highestOf = (list: readonly { n: number }[], floor: number) => list.reduce((top, one) => Math.max(top, one.n), floor)
+
+async function isAway($: Engine) {
+  try {
+    const { stdout } = await $.process.run(['/bin/sh', '-c', PRESENCE_PROBE], { timeoutMs: 3_000 })
+    return isAwayFrom(stdout)
+  } catch (error) {
+    logDebug($, `the presence could not be read; the human counts as away: ${String(error)}`)
+    return true
+  }
+}
+
+async function sendNotice($: Engine, notice: Notice) {
+  const { exitCode, stderr } = await $.process.run([resolvePath(notifyCommand, tasksRoot, homeDir), JSON.stringify(notice)], {
+    timeoutMs: 20_000,
+  })
+  if (exitCode !== 0) throw new Error(`exit code ${exitCode}${stderr.trim() === '' ? '' : `: ${stderr.trim()}`}`)
+}
+
+async function noticeNew($: Engine) {
+  const keys = await keysOf($)
+  const stored = await $.store.get(keys.noticed)
+  const last = isNoticed(stored) ? stored : { questions: 0, actions: 0 }
+  const newQuestions = (await read($, questions)).filter(q => !q.queuedAt && q.n > last.questions)
+  const newActions = (await read($, actions)).filter(a => !a.queuedAt && a.n > last.actions)
+  const isWaiting = waitingAsks > 0 && !isWaitNoticed
+  if (newQuestions.length + newActions.length === 0 && !isWaiting) {
+    noticeState = NEW_NOTICE
+    return
+  }
+  const at = await $.clock.now()
+  const key = `${chainId}:${highestOf(newQuestions, 0)}:${highestOf(newActions, 0)}:${isWaiting}`
+  if (key !== noticeState.key) {
+    noticeState = { ...noticeState, key, firstAt: noticeState.key === '' ? at : noticeState.firstAt, lastAt: at }
+  }
+  if (at < noticeState.nextAt) return
+  const isLate = at - noticeState.firstAt >= BURST_MAX_MS
+  if (at - noticeState.lastAt < BURST_QUIET_MS && !isLate) return
+  const { url } = await read($, remote)
+  if (isPageOn && url === '' && !isLate && newQuestions.length + newActions.length > 0) return
+  if (!(await isAway($))) return
+  try {
+    await sendNotice($, {
+      folder: folderOf(tasksRoot),
+      task: await taskOf($, keys.task),
+      questions: newQuestions.length,
+      actions: newActions.length,
+      isWaiting,
+      url: newQuestions.length + newActions.length > 0 ? url : '',
+    })
+  } catch (error) {
+    noticeState = { ...noticeState, nextAt: at + MAX_BACKOFF_MS }
+    logDebug($, `the notice could not be sent: ${String(error)}`)
+    await setRemote($, { noticeError: messageOf(error) })
+    return
+  }
+  noticeState = NEW_NOTICE
+  if (isWaiting) isWaitNoticed = true
+  await $.store.set(keys.noticed, {
+    questions: highestOf(newQuestions, last.questions),
+    actions: highestOf(newActions, last.actions),
+  })
+  await setRemote($, { noticeError: '' })
+}
+
+async function tickPage($: Engine) {
+  if (!isPageOn || isRemoteTicking) return
+  isRemoteTicking = true
+  try {
+    await syncPage($)
+  } catch (error) {
+    logDebug($, `the session page check failed: ${String(error)}`)
+  } finally {
+    isRemoteTicking = false
+  }
+}
+
+async function tickNotice($: Engine) {
+  if (notifyCommand === '' || isNoticeTicking) return
+  isNoticeTicking = true
+  try {
+    await noticeNew($)
+  } catch (error) {
+    logDebug($, `the notice check failed: ${String(error)}`)
+  } finally {
+    isNoticeTicking = false
+  }
+}
+
+// Questions asked in the same step are registered at the same time: each takes its number in turn.
+let numbering: Promise<unknown> = Promise.resolve()
+
+function nextNumber($: Engine, kind: 'seq' | 'actionSeq') {
+  const taken = numbering.then(async () => {
+    const key = (await keysOf($))[kind]
+    const n = Number((await $.store.get(key)) ?? 0) + 1
+    await $.store.set(key, n)
+    return n
+  })
+  numbering = taken.catch(() => undefined)
+  return taken
+}
+
+async function noteTask($: Engine, raw: unknown) {
+  const name = taskNameOf(raw)
+  if (name !== '') await $.store.set((await keysOf($)).task, name)
 }
 
 // A teammate in a pane of its own is a separate `claude --agent-id …` process, so the hooks
@@ -1321,6 +1606,8 @@ export async function isTeammateProcess($: Engine) {
 export const register: Register = (on, options) => {
   const sound = soundOf(options.sound)
   let isSoundOptionReported = false
+  isPageOn = options.sessionPage === true
+  notifyCommand = typeof options.notifyCommand === 'string' ? options.notifyCommand.trim() : ''
 
   on('session.start', async ($, e, next) => {
     if (await isTeammateProcess($)) return next(e)
@@ -1351,6 +1638,11 @@ export const register: Register = (on, options) => {
       inputSchema: {
         type: 'object',
         properties: {
+          task: {
+            type: 'string',
+            description:
+              'The task you are working on, as a short plain name of 2 to 6 words in the language the human uses, such as "Google login". Never a ticket id or a branch name. The human reads it in a phone notice to know what this is about.',
+          },
           question: { type: 'string', description: 'The question, one sentence.' },
           context: { type: 'string', description: 'The minimum context needed to answer without reading the chat.' },
           options: {
@@ -1364,7 +1656,7 @@ export const register: Register = (on, options) => {
           },
           recommended: { type: 'string', description: 'The key of the option you recommend.' },
         },
-        required: ['question'],
+        required: ['task', 'question'],
       },
       isDeferred: false,
     })
@@ -1400,11 +1692,16 @@ export const register: Register = (on, options) => {
       inputSchema: {
         type: 'object',
         properties: {
+          task: {
+            type: 'string',
+            description:
+              'The task you are working on, as a short plain name of 2 to 6 words in the language the human uses, such as "Google login". Never a ticket id or a branch name. The human reads it in a phone notice to know what this is about.',
+          },
           action: { type: 'string', description: 'What the human has to do, one sentence.' },
           context: { type: 'string', description: 'The minimum context needed to do it without reading the chat.' },
           url: { type: 'string', description: 'A link where the action is done, if any: the pull request, the page to test.' },
         },
-        required: ['action'],
+        required: ['task', 'action'],
       },
       isDeferred: false,
     })
@@ -1454,6 +1751,15 @@ export const register: Register = (on, options) => {
       void pollFlow($).catch(error => logDebug($, `the flow check failed: ${String(error)}`))
     })
 
+    remotePolling?.cancel()
+    remotePolling = undefined
+    if (isPageOn || notifyCommand !== '') {
+      remotePolling = $.clock.every(REMOTE_TICK_MS, () => {
+        void tickPage($)
+        void tickNotice($)
+      })
+    }
+
     await update($, now, () => new Date().toISOString())
     $.clock.every(60_000, () => void update($, now, () => new Date().toISOString()))
     await save($)
@@ -1475,6 +1781,8 @@ export const register: Register = (on, options) => {
     if (e.reason !== 'clear' && e.reason !== 'resume') {
       polling?.cancel()
       polling = undefined
+      remotePolling?.cancel()
+      remotePolling = undefined
     }
     if (e.reason === 'clear' && isLead) {
       try {
@@ -1508,9 +1816,7 @@ export const register: Register = (on, options) => {
     const question = typeof input.question === 'string' ? input.question.trim() : ''
     if (question === '') return { deny: 'question is required.' }
 
-    const { seq } = await keysOf($)
-    const n = Number((await $.store.get(seq)) ?? 0) + 1
-    await $.store.set(seq, n)
+    const n = await nextNumber($, 'seq')
     const options = optionsOf(input.options)
     const recommended =
       typeof input.recommended === 'string' && options.some(o => o.key === input.recommended) ? input.recommended : undefined
@@ -1523,6 +1829,7 @@ export const register: Register = (on, options) => {
       ...(recommended ? { recommended } : {}),
       askedAt,
     }
+    await noteTask($, input.task)
     await update($, questions, all => [...all, entry])
     await save($)
     await notifyChange($, sound, 'questions')
@@ -1552,9 +1859,7 @@ export const register: Register = (on, options) => {
     const action = typeof input.action === 'string' ? input.action.trim() : ''
     if (action === '') return { deny: 'action is required.' }
 
-    const { actionSeq } = await keysOf($)
-    const n = Number((await $.store.get(actionSeq)) ?? 0) + 1
-    await $.store.set(actionSeq, n)
+    const n = await nextNumber($, 'actionSeq')
     const url = typeof input.url === 'string' ? input.url.trim() : ''
     const askedAt = new Date().toISOString()
     const entry: Action = {
@@ -1564,6 +1869,7 @@ export const register: Register = (on, options) => {
       ...(url !== '' ? { url } : {}),
       askedAt,
     }
+    await noteTask($, input.task)
     await update($, actions, all => [...all, entry])
     await save($)
     await notifyChange($, sound, 'actions')
@@ -1579,6 +1885,17 @@ export const register: Register = (on, options) => {
     if (!(await removeAction($, n))) return { deny: `There is no pending A${n}.` }
     return { result: `A${n} removed from the pane.` }
   }).catch(($, e, next) => (next.called ? next(e) : { deny: 'pending-questions failed; ask the human in the chat instead.' }))
+
+  // The human answers this one in the session, not on the page, so its notice carries no link.
+  on('tool.call', { tool: 'AskUserQuestion' }, async ($, e, next) => {
+    if (waitingAsks === 0) isWaitNoticed = false
+    waitingAsks += 1
+    try {
+      return await next(e)
+    } finally {
+      waitingAsks -= 1
+    }
+  })
 
   on('tool.call', { tool: 'Write' }, async ($, e, next) => {
     const result = await next(e)
@@ -1795,13 +2112,39 @@ export const register: Register = (on, options) => {
         entries.map(entry => entry.text),
         columns,
       ) + (section === 'tasks' ? 2 : 0)
-    const page = (key: string, estimate: number, content: RenderNode) =>
-      withScrollbar(
-        `${key}:nav:${entries.map(entry => entry.text).join('|')}`,
-        estimate,
-        content,
+    const link = await read($, remote)
+    const remoteErrors = [
+      ...(link.pageError === '' ? [] : [`The session page is not up to date: ${link.pageError}`]),
+      ...(link.noticeError === '' ? [] : [`The last notice was not sent: ${link.noticeError}`]),
+    ]
+    const hasPageLink = link.url !== '' && (list.length > 0 || todo.length > 0)
+    const remoteRows = (hasPageLink ? [rowsOf(`📱 ${link.url}`, columns)] : []).concat(remoteErrors.map(text => rowsOf(text, columns)))
+    const isListShown = current.kind === 'list' || current.kind === 'actions'
+    const page = (key: string, estimate: number, content: RenderNode) => {
+      const hasFooter = isListShown && remoteRows.length > 0
+      return withScrollbar(
+        `${key}:nav:${entries.map(entry => entry.text).join('|')}${hasFooter ? `:remote:${remoteRows.join(',')}` : ''}`,
+        hasFooter ? stackRows([estimate, remoteRows.reduce((sum, rows) => sum + rows, 0)]) : estimate,
+        hasFooter ? (
+          <Box flexDirection="column" gap={1}>
+            {content}
+            <Box key="remote" flexDirection="column">
+              {hasPageLink && (
+                <Text>
+                  📱 <Link href={link.url}>{link.url}</Link>
+                </Text>
+              )}
+              {remoteErrors.map(text => (
+                <Text color="warning">{text}</Text>
+              ))}
+            </Box>
+          </Box>
+        ) : (
+          content
+        ),
         { rows: navRows, node: nav },
       )
+    }
 
     if (isFlow) {
       const { tasks: flowTasks, openKey } = await read($, flow)

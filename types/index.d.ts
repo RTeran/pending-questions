@@ -62,6 +62,10 @@ export type View =
   | { kind: 'tasks-flow' }
   | { kind: 'tasks-setup' }
 
+export type SessionPage = { slug: string; version: string; url: string; isReady: boolean }
+
+export type Remote = { url: string; pageError: string; noticeError: string }
+
 export type ScrollCache = { key: string; contentRows: number }
 
 declare module 'claude-code' {
@@ -76,6 +80,7 @@ declare module 'claude-code' {
       view: Shaped<View>
       now: string
       scroll: Shaped<ScrollCache>
+      remote: Shaped<Remote>
     }
   }
 }
