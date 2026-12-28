@@ -608,7 +608,8 @@ async function refreshStatus($: Engine) {
   $.ui.status(parts.length === 0 ? undefined : `${parts.join(' · ')} · /questions`)
 }
 
-const VIEW_OF: Record<Section, View> = { questions: { kind: 'list' }, actions: { kind: 'actions' }, tasks: { kind: 'tasks' } }
+const TASKS_LIST: View = { kind: 'tasks' }
+const VIEW_OF: Record<Section, View> = { questions: { kind: 'list' }, actions: { kind: 'actions' }, tasks: { kind: 'tasks-flow' } }
 
 export const sectionOf = (shown: View): Section =>
   shown.kind === 'actions' || shown.kind === 'action'
@@ -644,9 +645,21 @@ async function setView($: Engine, next: (current: View) => View) {
   }
 }
 
+// The setup card is drawn in List, so Tasks opens there until the card is answered.
+async function setSectionView($: Engine, section: Section) {
+  const isSetup = section === 'tasks' && needsTasksSetup(await read($, tasks))
+  await setView($, () => (isSetup ? TASKS_LIST : VIEW_OF[section]))
+  if (section === 'tasks' && !isSetup) void refreshFlow($)
+}
+
 async function openSection($: Engine, section: Section) {
   await update($, unseen, marks => ({ ...marks, [section]: false }))
-  await setView($, () => VIEW_OF[section])
+  await setSectionView($, section)
+}
+
+async function openTasksList($: Engine) {
+  await update($, unseen, marks => ({ ...marks, tasks: false }))
+  await setView($, () => TASKS_LIST)
 }
 
 // A section the human picked stays shown even when empty; only when its content goes away on its
@@ -663,7 +676,7 @@ async function settleView($: Engine, changed?: Section) {
       (await read($, actions)).length,
       hasTasksContent(await read($, tasks)),
     ) ?? preferred
-  if (shown !== preferred) await setView($, () => VIEW_OF[shown])
+  if (shown !== preferred) await setSectionView($, shown)
   await update($, unseen, marks => (marks[shown] ? { ...marks, [shown]: false } : marks))
 }
 
@@ -687,26 +700,85 @@ async function isPaneShown($: Engine) {
   }
 }
 
-// While the human is in a question or an action on a shown pane, the pane stays put: the change is marked on
-// its menu button instead. Tasks then make no sound either, as they are never urgent.
+const waiting = new Set<Section>()
+
+async function isWriting($: Engine) {
+  if ((await $.prompt.read()).text.trim() !== '') return true
+  if (!(await isPaneShown($))) return false
+  const shown = await read($, view)
+  if (sectionOf(shown) === 'tasks') {
+    const source = await read($, tasks)
+    return shown.kind !== 'tasks-flow' && needsTasksSetup(source) && source.draft !== source.path
+  }
+  if (shown.kind !== 'action') return false
+  const open = (await read($, actions)).find(a => a.n === shown.n)
+  return open !== undefined && !open.queuedAt && (open.draft ?? '').trim() !== ''
+}
+
+// While the human is in a question or an action on a shown pane, the pane stays put, except that a new question
+// takes it out of an action that is only being read. Tasks do not take it out of the pending questions either.
+async function staysOnView($: Engine, section: Section) {
+  if (!(await isPaneShown($))) return false
+  const shown = await read($, view)
+  if (shown.kind === 'question') return true
+  if (shown.kind === 'action') return section !== 'questions'
+  return section === 'tasks' && shown.kind === 'list' && (await read($, questions)).length > 0
+}
+
+const isViewOf = (shown: View, section: Section) =>
+  shown.kind === VIEW_OF[section].kind || (section === 'tasks' && shown.kind === 'tasks')
+
+async function isSectionOpen($: Engine, section: Section) {
+  return isViewOf(await read($, view), section) && (await isPaneShown($))
+}
+
+async function showSection($: Engine, section: Section) {
+  if (isViewOf(await read($, view), section)) await update($, unseen, marks => ({ ...marks, [section]: false }))
+  else await openSection($, section)
+}
+
+async function openWaiting($: Engine) {
+  if (waiting.size === 0 || (await isWriting($))) return
+  const marks = await read($, unseen)
+  const hasContent: Record<Section, boolean> = {
+    questions: (await read($, questions)).length > 0,
+    actions: (await read($, actions)).length > 0,
+    tasks: (await read($, tasks)).exists,
+  }
+  const waited = SECTION_ORDER.filter(section => waiting.has(section) && marks[section])
+  waiting.clear()
+  for (const section of waited.filter(one => !hasContent[one])) {
+    await update($, unseen, all => ({ ...all, [section]: false }))
+  }
+  const next = waited.find(section => hasContent[section])
+  if (!next || (await staysOnView($, next))) return
+  await showSection($, next)
+  openPane($)
+}
+
+// A change that must not move the pane is marked on its menu button instead. Tasks then make no sound either,
+// as they are never urgent. While the human writes anywhere, it waits for them to finish (openWaiting).
 async function notifyChange($: Engine, sound: Sound, section: Section, text?: string) {
-  let isInDetail = false
+  let staysPut = false
   try {
-    const shown = await read($, view)
-    isInDetail = (shown.kind === 'question' || shown.kind === 'action') && (await isPaneShown($))
-    if (isInDetail) await update($, unseen, marks => ({ ...marks, [section]: true }))
-    else if (section !== 'tasks' || shown.kind !== 'tasks-flow') await openSection($, section)
+    staysPut = await staysOnView($, section)
+    if (!staysPut && !(await isSectionOpen($, section)) && (await isWriting($))) {
+      staysPut = true
+      waiting.add(section)
+    }
+    if (staysPut) await update($, unseen, marks => ({ ...marks, [section]: true }))
+    else await showSection($, section)
   } catch (error) {
     logDebug($, `the pane state for the ${section} change could not be written: ${String(error)}`)
   }
-  if (!isInDetail || section !== 'tasks') {
+  if (!staysPut || section !== 'tasks') {
     try {
       await chime($, sound, section)
     } catch (error) {
       logSoundFailure($, error, section)
     }
   }
-  if (!isInDetail) openPane($)
+  if (!staysPut) openPane($)
   if (text) {
     try {
       $.ui.toast(text)
@@ -1056,7 +1128,7 @@ async function chooseTasksPath($: Engine, sound: Sound, raw: string) {
   try {
     const path = resolvePath(typed, tasksRoot, homeDir)
     await $.store.set(`tasksFile:${tasksRoot}`, path)
-    await openSection($, 'tasks')
+    await openTasksList($)
     await useTasksPath($, sound, path, true)
     $.ui.toast(`Tasks file set to ${path}.`)
   } catch (error) {
@@ -1168,12 +1240,6 @@ function refreshFlow($: Engine) {
 
 async function pollFlow($: Engine) {
   if ((await read($, view)).kind === 'tasks-flow' && (await isPaneShown($))) await refreshFlow($)
-}
-
-async function openFlow($: Engine) {
-  await update($, unseen, marks => ({ ...marks, tasks: false }))
-  await setView($, () => ({ kind: 'tasks-flow' }))
-  await refreshFlow($)
 }
 
 const FLOW_STYLES: Record<FlowStyle, { bold?: true; dimColor?: true; color?: string; backgroundColor?: string; inverse?: true }> = {
@@ -1384,6 +1450,7 @@ export const register: Register = (on, options) => {
     polling?.cancel()
     polling = $.clock.every(TASKS_POLL_MS, () => {
       void observe($, sound, true)
+      void openWaiting($).catch(error => logDebug($, `the waiting section could not be opened: ${String(error)}`))
       void pollFlow($).catch(error => logDebug($, `the flow check failed: ${String(error)}`))
     })
 
@@ -1703,8 +1770,8 @@ export const register: Register = (on, options) => {
     )
     const isFlow = current.kind === 'tasks-flow'
     const subTabs = [
-      { key: 'list', label: 'List', isOpen: !isFlow, open: () => openSection($, 'tasks') },
-      { key: 'flow', label: 'Flow', isOpen: isFlow, open: () => openFlow($) },
+      { key: 'list', label: 'List', isOpen: !isFlow, open: () => openTasksList($) },
+      { key: 'flow', label: 'Flow', isOpen: isFlow, open: () => openSection($, 'tasks') },
     ]
     const nav =
       section === 'tasks' ? (
