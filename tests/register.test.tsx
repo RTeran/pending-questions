@@ -215,7 +215,8 @@ const engine = (
     return {}
   })
   on('session.start', (_, e) => ({ cwd: e.cwd }))
-  on('prompt.read', () => ({ value: { text: '', cursor: 0 } }))
+  let chatDraft = ''
+  on('prompt.read', () => ({ value: { text: chatDraft, cursor: chatDraft.length } }))
   const pluginSubmits: string[] = []
   let isSubmitFailing = false
   let held: Promise<void> | undefined
@@ -245,6 +246,9 @@ const engine = (
     },
     failOpen: () => {
       isOpenFailing = true
+    },
+    typeInChat: (text: string) => {
+      chatDraft = text
     },
     hidePane: () => {
       isPaneShown = false
@@ -1354,6 +1358,7 @@ describe('tasks source', () => {
     await $.session.start(START)
     const ui = await $.ui.mount(PANE)
     await ui.press({ key: 'nav-tasks' })
+    await ui.press({ key: 'subnav-list' })
     expect((await ui.find({ type: 'Markdown' }))?.props).toMatchObject({ text: TASKS })
     expect((await navTexts(ui))['nav-tasks']).toBe('▸ 📋 Tasks 0/2')
     await ui.unmount()
@@ -1427,6 +1432,7 @@ describe('tasks setup', () => {
     fs.write('/repo/TASKS.md', 'Plan notes\n')
     await clock.advance(5_000)
     await ui.press({ key: 'nav-tasks' })
+    await ui.press({ key: 'subnav-list' })
     expect((await ui.find({ type: 'Markdown' }))?.props).toMatchObject({ text: 'Plan notes\n' })
     expect(alerts).toHaveLength(1)
     await ui.unmount()
@@ -1447,6 +1453,7 @@ describe('tasks notifications', () => {
     expect(toasts).toContain('2 tasks done, 1 added')
 
     const ui = await $.ui.mount(PANE)
+    await ui.press({ key: 'subnav-list' })
     expect((await ui.find({ type: 'Markdown' }))?.props.text).toMatch(/three/)
     await ui.unmount()
   })
@@ -1475,6 +1482,7 @@ describe('tasks notifications', () => {
 
     const ui = await $.ui.mount(PANE)
     await ui.press({ key: 'nav-tasks' })
+    await ui.press({ key: 'subnav-list' })
     expect((await ui.find({ type: 'Markdown' }))?.props.text).toMatch(/Some notes first/)
     await ui.unmount()
   })
@@ -1548,6 +1556,7 @@ describe('tasks notifications', () => {
     await $.session.start(START)
     const ui = await $.ui.mount(PANE)
     await ui.press({ key: 'nav-tasks' })
+    await ui.press({ key: 'subnav-list' })
 
     fs.write('/repo/TASKS.md', '# Tasks\n- [ ] written now\n')
     const result = await $.tool.call({ tool: 'Write', file_path: '/repo/TASKS.md', content: '' } as never)
@@ -1715,6 +1724,7 @@ describe('tasks review', () => {
 
     const ui = await $.ui.mount(PANE)
     await ui.press({ key: 'nav-tasks' })
+    await ui.press({ key: 'subnav-list' })
     expect(await ui.find({ type: 'Text', text: /larger than 4 MiB/ })).toBeDefined()
     await ui.unmount()
 
@@ -1763,6 +1773,7 @@ describe('tasks review', () => {
     expect(toasts.filter(text => /task/.test(text))).toEqual([])
     const ui = await $.ui.mount(PANE)
     await ui.press({ key: 'nav-tasks' })
+    await ui.press({ key: 'subnav-list' })
     expect((await ui.find({ type: 'Markdown' }))?.props.text).toBe(TASKS)
     await ui.unmount()
   })
@@ -1793,6 +1804,7 @@ describe('tasks review', () => {
     await $.session.start(START)
     const ui = await $.ui.mount(PANE)
     await ui.press({ key: 'nav-tasks' })
+    await ui.press({ key: 'subnav-list' })
 
     fs.write('/repo/TASKS.md', '# Tasks\n- [ ] via relative\n')
     await $.tool.call({ tool: 'Write', file_path: 'docs/../TASKS.md', content: '' } as never)
@@ -2086,7 +2098,7 @@ describe('menu review', () => {
     await $.session.start(START)
     const ui = await $.ui.mount(PANE)
     expect(await navTexts(ui)).toEqual({ 'nav-questions': '❓ Questions (0)', 'nav-actions': '🛠 Actions (0)', 'nav-tasks': '▸ 📋 Tasks 0/2' })
-    expect(await ui.find({ type: 'Markdown' })).toBeDefined()
+    expect(await ui.find({ type: 'Button', key: 'subnav-flow' })).toBeDefined()
     await ui.unmount()
   })
 
@@ -2129,18 +2141,175 @@ describe('menu review', () => {
     await ui.unmount()
   })
 
-  test('a new item while an action is shown keeps the view', async ($, on) => {
+  test('a new question while an action is being read opens Questions', async ($, on) => {
+    const { opened } = engine(on)
+    await $.session.start(START)
+    await $.tool.call({ tool: ACTION_OPEN, action: 'merge it' })
+    const ui = await $.ui.mount(PANE)
+    await ui.press({ key: 'a-1' })
+    const before = opened.length
+    await $.tool.call({ tool: OPEN, question: 'one' })
+    expect(opened).toHaveLength(before + 1)
+    expect((await navTexts(ui))['nav-questions']).toBe('▸ ❓ Questions (1)')
+    await ui.unmount()
+  })
+
+  test('a new question waits while a comment is being written, and opens once it is not', async ($, on) => {
+    const { opened, alerts, clock } = engine(on)
+    await $.session.start(START)
+    await $.tool.call({ tool: ACTION_OPEN, action: 'merge it' })
+    const ui = await $.ui.mount(PANE)
+    await ui.press({ key: 'a-1' })
+    const { key } = (await ui.find({ type: 'Input' }))!
+    await ui.input({ key: key!, text: 'half a comment', kind: 'change' })
+    const before = opened.length
+    const sounds = alerts.length
+    await $.tool.call({ tool: OPEN, question: 'one' })
+    await clock.advance(5_000)
+    expect(opened).toHaveLength(before)
+    expect(alerts).toHaveLength(sounds + 1)
+    expect((await ui.find({ type: 'Input' }))?.props.value).toBe('half a comment')
+    expect((await navTexts(ui))['nav-questions']).toBe('❓ Questions (1) (new)')
+
+    await ui.input({ key: key!, text: '', kind: 'change' })
+    await clock.advance(5_000)
+    expect(opened).toHaveLength(before + 1)
+    expect((await navTexts(ui))['nav-questions']).toBe('▸ ❓ Questions (1)')
+    await ui.unmount()
+  })
+
+  test('a new question waits while the human writes in the chat, and opens once it is sent', async ($, on) => {
+    const { control, opened, clock } = engine(on)
+    await $.session.start(START)
+    control.hidePane()
+    control.typeInChat('half a prompt')
+    const before = opened.length
+    await $.tool.call({ tool: OPEN, question: 'one' })
+    await clock.advance(5_000)
+    expect(opened).toHaveLength(before)
+    control.typeInChat('')
+    await clock.advance(5_000)
+    expect(opened).toHaveLength(before + 1)
+    await clock.advance(5_000)
+    expect(opened).toHaveLength(before + 1)
+  })
+
+  test('a new question waits while the path of the tasks file is being written', async ($, on) => {
+    const { clock } = engine(on, {}, 'main\n', false, 'ok', {})
+    await $.session.start(START)
+    const ui = await $.ui.mount(PANE)
+    await ui.input({ key: 'tasks-path', text: 'docs/to', kind: 'change' })
+    await $.tool.call({ tool: OPEN, question: 'one' })
+    await clock.advance(5_000)
+    expect((await ui.find({ type: 'Input', key: 'tasks-path' }))?.props.value).toBe('docs/to')
+    await ui.unmount()
+  })
+
+  test('a waiting question that the human already opened or that is gone does not move the pane later', async ($, on) => {
+    const { control, opened, clock } = engine(on)
+    await $.session.start(START)
+    const ui = await $.ui.mount(PANE)
+    control.typeInChat('half a prompt')
+    const before = opened.length
+    await $.tool.call({ tool: OPEN, question: 'one' })
+    await ui.press({ key: 'nav-questions' })
+    await ui.press({ key: 'nav-actions' })
+    control.typeInChat('')
+    await clock.advance(5_000)
+    expect((await navTexts(ui))['nav-actions']).toMatch(/^▸/)
+
+    control.typeInChat('more')
+    await $.tool.call({ tool: OPEN, question: 'two' })
+    await $.tool.call({ tool: CLOSE, n: 1 })
+    await $.tool.call({ tool: CLOSE, n: 2 })
+    control.typeInChat('')
+    await clock.advance(5_000)
+    expect(opened).toHaveLength(before)
+    expect((await navTexts(ui))['nav-questions']).not.toMatch(/new/)
+    await ui.unmount()
+  })
+
+  test('a new action waits while the human writes in the chat, and sounds at once', async ($, on) => {
+    const { control, opened, alerts, clock } = engine(on)
+    await $.session.start(START)
+    control.hidePane()
+    control.typeInChat('half a prompt')
+    const before = opened.length
+    await $.tool.call({ tool: ACTION_OPEN, action: 'merge it' })
+    await clock.advance(5_000)
+    expect(opened).toHaveLength(before)
+    expect(alerts).toHaveLength(1)
+    control.typeInChat('')
+    await clock.advance(5_000)
+    expect(opened).toHaveLength(before + 1)
+    const ui = await $.ui.mount(PANE)
+    expect((await navTexts(ui))['nav-actions']).toBe('▸ 🛠 Actions (1)')
+    await ui.unmount()
+  })
+
+  test('a task change waits in silence while the human writes in the chat', async ($, on) => {
+    const { control, fs, opened, alerts, toasts, clock } = engine(on)
+    await $.session.start(START)
+    control.hidePane()
+    control.typeInChat('half a prompt')
+    const before = opened.length
+    fs.write('/repo/TASKS.md', '# Tasks\n- [x] one\n- [ ] two\n')
+    await clock.advance(5_000)
+    await clock.advance(5_000)
+    expect(opened).toHaveLength(before)
+    expect(alerts).toEqual([])
+    expect(toasts).toHaveLength(1)
+    control.typeInChat('')
+    await clock.advance(5_000)
+    expect(opened).toHaveLength(before + 1)
+  })
+
+  test('when several sections waited, the questions open and the others stay marked', async ($, on) => {
+    const { control, opened, clock } = engine(on)
+    await $.session.start(START)
+    control.typeInChat('half a prompt')
+    const before = opened.length
+    await $.tool.call({ tool: ACTION_OPEN, action: 'merge it' })
+    await $.tool.call({ tool: OPEN, question: 'one' })
+    control.typeInChat('')
+    await clock.advance(5_000)
+    await clock.advance(5_000)
+    expect(opened).toHaveLength(before + 1)
+    const ui = await $.ui.mount(PANE)
+    expect(await navTexts(ui)).toMatchObject({
+      'nav-questions': '▸ ❓ Questions (1)',
+      'nav-actions': '🛠 Actions (1) (new)',
+    })
+    await ui.unmount()
+  })
+
+  test('a task change does not leave Questions while one is pending', async ($, on) => {
+    const { fs, alerts, clock } = engine(on)
+    await $.session.start(START)
+    const ui = await $.ui.mount(PANE)
+    await $.tool.call({ tool: OPEN, question: 'one' })
+    const sounds = alerts.length
+    fs.write('/repo/TASKS.md', '# Tasks\n- [x] one\n- [ ] two\n')
+    await clock.advance(5_000)
+    await clock.advance(5_000)
+    await clock.advance(5_000)
+    expect((await navTexts(ui))['nav-questions']).toBe('▸ ❓ Questions (1)')
+    expect((await navTexts(ui))['nav-tasks']).toMatch(/\(new\)$/)
+    expect(alerts).toHaveLength(sounds)
+    await ui.unmount()
+  })
+
+  test('a new action while an action is shown keeps the view', async ($, on) => {
     engine(on)
     await $.session.start(START)
     await $.tool.call({ tool: ACTION_OPEN, action: 'merge it' })
     const ui = await $.ui.mount(PANE)
     await ui.press({ key: 'a-1' })
-    await $.tool.call({ tool: OPEN, question: 'one' })
+    await $.tool.call({ tool: ACTION_OPEN, action: 'test it' })
     expect(await ui.find({ type: 'Button', key: 'action-done' })).toBeDefined()
-    expect((await navTexts(ui))['nav-questions']).toBe('❓ Questions (1) (new)')
+    expect((await navTexts(ui))['nav-actions']).toBe('▸ 🛠 Actions (2) (new)')
     await ui.press({ key: 'back-actions' })
-    await ui.press({ key: 'nav-questions' })
-    expect((await navTexts(ui))['nav-questions']).toBe('▸ ❓ Questions (1)')
+    expect((await navTexts(ui))['nav-actions']).toBe('▸ 🛠 Actions (2)')
     await ui.unmount()
   })
 
@@ -2578,15 +2747,49 @@ describe('Tasks tabs', () => {
     return mocks
   }
 
-  test('Tasks opens on the list, and List comes first', async ($, on) => {
+  test('Tasks opens on Flow with its tasks read, and List is one press away', async ($, on) => {
     await start($ as never, on)
     const ui = await $.ui.mount(wide(40))
     await ui.press({ key: 'nav-tasks' })
+    await settle()
     const tabs = (await ui.findAll({ type: 'Button' })).filter(b => b.key?.startsWith('subnav-'))
-    expect(tabs.map(b => b.text)).toEqual(['▸ List', 'Flow'])
+    expect(tabs.map(b => b.text)).toEqual(['List', '▸ Flow'])
+    expect(await has(ui, /● login/)).toBe(true)
+    await ui.press({ key: 'subnav-list' })
+    expect(await ui.find({ type: 'Markdown' })).toBeDefined()
     expect(await ui.find({ type: 'Markdown' })).toBeDefined()
     await ui.press({ key: 'nav-questions' })
     expect(await ui.find({ type: 'Button', key: 'subnav-flow' })).toBeUndefined()
+    await ui.unmount()
+  })
+
+  test('a session that starts on Tasks starts on Flow', async ($, on) => {
+    await start($ as never, on)
+    const ui = await $.ui.mount(wide(40))
+    await settle()
+    expect((await ui.find({ type: 'Button', key: 'subnav-flow' }))?.text).toBe('▸ Flow')
+    expect(await has(ui, /● login/)).toBe(true)
+    await ui.unmount()
+  })
+
+  test('a task change does not take the human out of List', async ($, on) => {
+    const { clock, fs } = await start($ as never, on)
+    const ui = await $.ui.mount(wide(40))
+    await ui.press({ key: 'subnav-list' })
+    fs.write('/repo/TASKS.md', LONG.replace('- [ ] task 0', '- [x] task 0'))
+    await clock.advance(5_000)
+    await clock.advance(5_000)
+    expect((await ui.find({ type: 'Button', key: 'subnav-list' }))?.text).toBe('▸ List')
+    expect((await ui.find({ type: 'Markdown' }))?.props.text).toMatch(/\[x\] task 0/)
+    await ui.unmount()
+  })
+
+  test('Tasks asks for the tasks file before it shows Flow', async ($, on) => {
+    await start($ as never, on, {})
+    const ui = await $.ui.mount(wide(40))
+    await ui.press({ key: 'nav-questions' })
+    await ui.press({ key: 'nav-tasks' })
+    expect(await ui.find({ type: 'Input', key: 'tasks-path' })).toBeDefined()
     await ui.unmount()
   })
 
@@ -2644,6 +2847,7 @@ describe('Tasks tabs', () => {
     const asked = () => logs.filter(line => /top of the new view/.test(line)).length
     const ui = await $.ui.mount(wide(20))
     await ui.press({ key: 'nav-tasks' })
+    await ui.press({ key: 'subnav-list' })
     await ui.redraw(wide(20, 30).props)
     await ui.press({ key: 'subnav-flow' })
     await settle()
@@ -2677,13 +2881,17 @@ describe('Tasks tabs', () => {
     const reads = () => fs.reads.filter(path => path.includes('/.agents/')).length
     const ui = await $.ui.mount(wide(40))
     await ui.press({ key: 'nav-tasks' })
+    await ui.press({ key: 'subnav-list' })
+    await settle()
+    const beforeList = reads()
+    fs.write('/repo/.agents/tasks/login/task.json', taskFile('login', 'review'))
     await clock.advance(5_000)
     await settle()
-    expect(reads()).toBe(0)
+    expect(reads()).toBe(beforeList)
     await ui.press({ key: 'subnav-flow' })
     await settle()
     const first = reads()
-    expect(first > 0).toBe(true)
+    expect(first > beforeList).toBe(true)
     await clock.advance(5_000)
     await settle()
     expect(reads()).toBe(first)
@@ -2705,6 +2913,7 @@ describe('Tasks tabs', () => {
     const { editorRuns, toasts, failingEditors } = await start($ as never, on)
     const ui = await $.ui.mount(wide(40))
     await ui.press({ key: 'nav-tasks' })
+    await ui.press({ key: 'subnav-list' })
     await ui.press({ key: 'tasks-edit' })
     await settle()
     expect(editorRuns).toEqual([['code', '--new-window', '/repo/TASKS.md']])

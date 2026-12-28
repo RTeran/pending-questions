@@ -51,7 +51,8 @@ something by hand, provide a credential.
 
 ## Tasks
 
-The Tasks section has two tabs of its own: **List**, open by default, and **Flow**.
+The Tasks section has two tabs of its own: **List** and **Flow**, open by default. While the pane asks
+for the path of the tasks file, Tasks opens on that question instead.
 
 ### Flow
 
@@ -134,7 +135,14 @@ format. Two kinds of file are understood:
 
 - A new question, a new action or a notable task change plays a sound and opens the pane on that
   section. If you are reading a question or an action at that moment, the pane stays where it is
-  and the section's button shows `(new)`; a task change then makes no sound.
+  and the section's button shows `(new)`; a task change then makes no sound. A new question is the
+  exception while you are only reading an action: the pane goes to Questions.
+- A task change does not take the pane out of Questions while a question is pending: Tasks shows
+  `(new)`, without a sound.
+- While there is unsent text in the chat box, in an action's comment or in the tasks file path,
+  nothing new opens the pane or changes its tab. The section shows `(new)`; questions and actions
+  still play their sound. Within 5 seconds of you sending or clearing the text, the pane opens on
+  what was waiting: questions first, then actions, then tasks.
 - Each section has its own pause between sounds: 1 second for questions and actions, 1 minute for
   tasks.
 - The plugin's `sound` option picks the sound, on macOS:
