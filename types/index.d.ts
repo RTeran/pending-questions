@@ -41,7 +41,7 @@ export type FlowTask = {
   key: string
   id: string
   title: string
-  node: 'analysis' | 'design' | 'approve' | 'impl' | 'gate' | 'lite' | 'full' | 'blocked' | 'done'
+  node: 'analysis' | 'design' | 'approve' | 'impl' | 'gate' | 'lite' | 'full' | 'ask' | 'blocked' | 'done'
   url?: string
 }
 

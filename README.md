@@ -58,6 +58,9 @@ for the path of the tasks file, Tasks opens on that question instead.
 
 - Flow draws the steps of `/team-v2`, a multi-agent workflow, and puts each open task in the step it
   is in. Yellow boxes are the ones that wait for you. Done tasks show as a count.
+- A task blocked during its analysis sits in **You answer once**: it asks all its questions together
+  before any code. A task blocked later sits in **Blocked**, for a choice that is hard to undo or
+  because it used up its review rounds.
 - Press a task to see its title and, when the task has one, a link to ClickUp. Press it again, or
   `×`, to close it.
 - The tasks come from `.agents/tasks/<id>/task.json` in the project root. Those of the folders under
