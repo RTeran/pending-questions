@@ -241,7 +241,8 @@ const FULL = [
 ]
 const ROUND = [
   bold('6. Review and QA round, by size'),
-  dim('from round 2: fewer reviewers, on the fixes'),
+  dim('from round 2: full reads the whole branch,'),
+  dim('lite only the fixes'),
   dim('and only a serious problem opens another'),
 ]
 const PUBLISH = [bold('Publish the PR?'), plain('review the decisions first'), plain('nothing ships without you')]
